@@ -51,6 +51,8 @@ namespace ServerConfig {
 
     std::string BlueTeamDifficulty = "veteran";
     std::string RedTeamDifficulty  = "veteran";
+    std::string BlueTeamHeroes[5];           // hero of the bot in each role (offlane, mid, carry, support, jungle), "" = random
+    std::string RedTeamHeroes[5];
 
     bool  EnableBossMod            = true;
     float BossMaxHpMult            = 0.9f;
@@ -133,12 +135,21 @@ namespace ServerConfig {
             if (root.isMember(k) && root[k].isString()) target = root[k].asString();
         };
 
+        auto readHeroes = [&](const char* k, std::string (&target)[5]) {
+            if (!root.isMember(k) || !root[k].isArray()) return;
+            for (Json::ArrayIndex i = 0; i < 5 && i < root[k].size(); i++) {
+                if (root[k][i].isString()) target[i] = root[k][i].asString();
+            }
+        };
+
         readBool  ("enable_buff_patch",              EnableBuffPatch);
         readFloat ("enemy_buff_multiplier",          EnemyBuffMultiplier,      0.01f, 100.0f);
         readFloat ("friendly_buff_multiplier",       FriendlyBuffMultiplier,   0.01f, 100.0f);
         readBool  ("enable_bot_speed_buff",          EnableBotSpeedBuff);
         readString("blue_team_difficulty",           BlueTeamDifficulty);
         readString("red_team_difficulty",            RedTeamDifficulty);
+        readHeroes("blue_team_heroes",               BlueTeamHeroes);
+        readHeroes("red_team_heroes",                RedTeamHeroes);
         readBool  ("enable_boss_mod",                EnableBossMod);
         readFloat ("boss_regen_mult",                BossRegenMult,            0.01f, 0.59f);
         readFloat ("boss_maxhp_mult",                BossMaxHpMult,            0.01f, 10.0f);
@@ -4230,7 +4241,18 @@ namespace Hooking {
 
                 auto SpawnBotForRole = [&](EOrionTeam team, int roleIndex, EAIBotDifficulty difficulty) {
                     UOrionHeroData* heroData = nullptr;
-                    if (ENABLE_MATCHUP_PIN) {
+                    const std::string (&picks)[5] = team == EOrionTeam::TeamBlue ? ServerConfig::BlueTeamHeroes : ServerConfig::RedTeamHeroes;
+                    const auto isPick = [](UOrionHeroData* h, const std::string& pick) {
+                        return h && !pick.empty() && reinterpret_cast<UObject*>(h)->GetName() == "HeroData_" + pick;
+                    };
+                    if (!picks[roleIndex].empty()) {
+                        for (const auto& bucket : RoleBuckets) {    // holds only heroes that work as bots
+                            for (UOrionHeroData* h : bucket) if (isPick(h, picks[roleIndex])) heroData = h;
+                        }
+                        std::cout << "[HEROES] team=" << static_cast<int>(team) << " role=" << roleIndex << " " << picks[roleIndex]
+                                  << (heroData ? "" : " not available, picking at random") << std::endl;
+                    }
+                    if (!heroData && ENABLE_MATCHUP_PIN) {
                         for (const MatchupPin& mp : matchupPins) {
                             if (mp.team != team || mp.role != roleIndex) continue;
                             for (UOrionHeroData* h : AllValidHeroes) {
@@ -4244,7 +4266,8 @@ namespace Hooking {
                         std::vector<UOrionHeroData*> pinFreePool;
                         for (UOrionHeroData* h : RoleBuckets[roleIndex]) {
                             if (!h) continue;
-                            bool bIsPinnedHero = false;
+                            bool bIsPinnedHero = std::any_of(std::begin(picks), std::end(picks),
+                                [&](const std::string& pick) { return isPick(h, pick); });
                             if (ENABLE_MATCHUP_PIN) {
                                 std::string hName = h->GetFullName();
                                 for (const MatchupPin& mp : matchupPins) {
