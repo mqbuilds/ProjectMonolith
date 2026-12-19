@@ -179,6 +179,8 @@ namespace GameLogic {
     }
 }
 
+volatile ULONGLONG g_audioSliderDirtyMs = 0;   // set by the ProcessEvent hook when an audio slider event fires
+
 namespace Hooking {
     bool procingCurrentFuncPtrs = false;
 
@@ -304,7 +306,7 @@ namespace Hooking {
         // Classify each UFunction by name once; afterwards only a pointer-keyed lookup per call.
         enum : uint32_t {
             FN_CARDSHOP_OPENED = 1, FN_DECK_SELECT = 2, FN_RETURN_MENU = 4,
-            FN_SSRT_SEND = 8, FN_SSRT_EVENT = 16, FN_AUDIO_TRACE = 32
+            FN_SSRT_SEND = 8, FN_SSRT_EVENT = 16, FN_AUDIO_TRACE = 32, FN_AUDIO_SLIDER = 64
         };
         static std::unordered_map<UFunction*, uint32_t> s_funcFlagCache;
         uint32_t fnFlags;
@@ -324,7 +326,8 @@ namespace Hooking {
                         && (n.find("Confirm") != std::string::npos || n.find("GenericRep") != std::string::npos)))
                     f |= FN_SSRT_EVENT;
                 static const char* const kAudioKeys[] = { "Volume", "Audio", "SoundClass", "SoundMix", "ApplySettings",
-                    "SaveSettings", "SaveConfig", "GameUserSettings", "ClientSettings", "UserSettings", "Mixer" };
+                    "SaveSettings", "SaveConfig", "Accept", "SettingsRoot", "GameUserSettings", "ClientSettings", "UserSettings", "Mixer" };
+                if (n.find("AudioSettings_C.BndEvt__Slider") != std::string::npos) f |= FN_AUDIO_SLIDER;
                 for (const char* k : kAudioKeys) if (n.find(k) != std::string::npos) { f |= FN_AUDIO_TRACE; break; }
                 it = s_funcFlagCache.emplace(function, f).first;
             }
@@ -341,6 +344,8 @@ namespace Hooking {
         }
 
   
+        if (fnFlags & FN_AUDIO_SLIDER) g_audioSliderDirtyMs = GetTickCount64();
+
         if (fnFlags & FN_AUDIO_TRACE) {
             // Diagnostic: record settings/audio calls so the "Apply doesn't save" bug can be traced. Rate-limited per function.
             static std::unordered_map<UFunction*, std::pair<ULONGLONG, int>> s_audioSeen;
@@ -852,6 +857,201 @@ void FixClientCardSpecs() {
 }
 
 
+
+// ---- Local persistence of the four audio volumes -----------------------------------------------
+// The sliders write to UClientSettingsRecord (Master/Music/Voice/Other GameVolume), which the game saves to the
+// online profile. That backend is stubbed here, so the values were lost on every restart. We keep our own copy in
+// audio_settings.txt next to Client.dll, restore it when the record appears, and save it when the user changes it.
+namespace AudioPersist {
+    struct Vol { float v[4] = { 1.f, 1.f, 1.f, 1.f }; };
+    static const char* kNames[4] = { "master", "music", "voice", "other" };
+
+    static std::string FilePath() {
+        char p[MAX_PATH] = { 0 };
+        HMODULE h = nullptr;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&FilePath), &h);
+        if (!h || !GetModuleFileNameA(h, p, MAX_PATH)) return "audio_settings.txt";
+        char* slash = strrchr(p, '\\');
+        if (slash) strcpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - p), "audio_settings.txt");
+        return p;
+    }
+
+    static void ALog(const std::string& msg) {
+        std::cout << "[AUDIO] " << msg << std::endl;
+        std::string p = FilePath();
+        const size_t k = p.rfind("audio_settings.txt");
+        if (k != std::string::npos) p.replace(k, std::string::npos, "audio_persist_log.txt");
+        std::ofstream f(p, std::ios::app);
+        if (f.is_open()) f << GetTickCount64() << " " << msg << "\n";
+    }
+
+    static bool Load(Vol& out) {
+        std::ifstream f(FilePath());
+        if (!f.is_open()) return false;
+        std::string line; int found = 0;
+        while (std::getline(f, line)) {
+            for (int i = 0; i < 4; i++) {
+                const std::string key = std::string(kNames[i]) + "=";
+                if (line.rfind(key, 0) == 0) { out.v[i] = std::strtof(line.c_str() + key.size(), nullptr); found++; }
+            }
+        }
+        return found == 4;
+    }
+
+    static void Save(const Vol& v) {
+        std::ofstream f(FilePath(), std::ios::trunc);
+        for (int i = 0; i < 4; i++) f << kNames[i] << "=" << v.v[i] << "\n";
+    }
+
+    static bool Same(const Vol& a, const Vol& b) {
+        for (int i = 0; i < 4; i++) if (std::fabs(a.v[i] - b.v[i]) > 0.0005f) return false;
+        return true;
+    }
+
+    static UObject* g_applyRec = nullptr;
+    static Vol g_applyVol;
+    static volatile bool g_applyOk = false;
+
+    // Runs on the game thread (via ProcInGameThread): push the volumes into the user sound mix.
+    static void ApplyOnGameThread() {
+        g_applyOk = false;
+        UObject* o = g_applyRec;
+        if (!Hooking::ClientIsLive(o)) return;
+        UClientSettingsRecord* r = reinterpret_cast<UClientSettingsRecord*>(o);
+        UGameplayStatics* gs = Globals::GetGameplayStatics();
+        UWorld* w = Globals::GetGWorld();
+        if (!gs || !w || !r->UserAudioSettingsSoundMix) return;
+        USoundClass* cls[4] = { r->UserMasterSoundClass, r->UserMusicSoundClass, r->UserVoiceSoundClass, r->UserOtherSoundClass };
+        bool all = true;
+        for (int i = 0; i < 4; i++) {
+            if (!cls[i]) { all = false; continue; }
+            gs->SetSoundMixClassOverride(w, r->UserAudioSettingsSoundMix, cls[i], g_applyVol.v[i], 1.0f, 0.0f, true);
+        }
+        gs->PushSoundMixModifier(w, r->UserAudioSettingsSoundMix);
+        g_applyOk = all;
+    }
+
+    static UObject* FindRecord() {
+        for (UOrionClientSettingsRecord* rec : SDKUtils::GetAllObjectsOfType<UOrionClientSettingsRecord>()) {
+            UObject* o = reinterpret_cast<UObject*>(rec);
+            if (Hooking::ClientIsLive(o) && !(static_cast<int32>(o->Flags) & 0x10)) return o;
+        }
+        return nullptr;
+    }
+
+    static Vol ReadRecord(UObject* o) {
+        UClientSettingsRecord* r = reinterpret_cast<UClientSettingsRecord*>(o);
+        Vol v; v.v[0] = r->MasterGameVolume; v.v[1] = r->MusicGameVolume; v.v[2] = r->VoiceGameVolume; v.v[3] = r->OtherGameVolume;
+        return v;
+    }
+
+    static void WriteRecord(UObject* o, const Vol& v) {
+        UClientSettingsRecord* r = reinterpret_cast<UClientSettingsRecord*>(o);
+        r->MasterGameVolume = v.v[0]; r->MusicGameVolume = v.v[1]; r->VoiceGameVolume = v.v[2]; r->OtherGameVolume = v.v[3];
+    }
+
+    // Read the four slider widgets (USlider::Value) while the audio page exists.
+    static bool ReadSliders(Vol& out) {
+        static const char* names[4] = { "SliderMainVolume", "SliderMusicVolume", "SliderVoiceVolume", "SliderOtherVolume" };
+        bool got[4] = { false, false, false, false };
+        for (USlider* sl : SDKUtils::GetAllObjectsOfType<USlider>()) {
+            UObject* o = reinterpret_cast<UObject*>(sl);
+            if (!Hooking::ClientIsLive(o) || (static_cast<int32>(o->Flags) & 0x10)) continue;
+            const std::string nm = o->GetName();
+            for (int i = 0; i < 4; i++)
+                if (nm == names[i]) { out.v[i] = sl->Value; got[i] = true; }
+        }
+        return got[0] && got[1] && got[2] && got[3];
+    }
+
+    // Called from MainLoop (~every 100 ms); does real work about once a second.
+    static UObject* s_recForSliders = nullptr;
+    static Vol s_lastSaved;
+    static bool s_haveLastSaved = false;
+
+    static void Tick() {
+        const ULONGLONG now = GetTickCount64();
+
+        // Slider-driven save: ~0.5 s after the last slider event, read the sliders and store them.
+        const ULONGLONG dirty = g_audioSliderDirtyMs;
+        if (dirty && now - dirty > 500) {
+            g_audioSliderDirtyMs = 0;
+            Vol sv;
+            if (ReadSliders(sv)) {
+                if (!s_haveLastSaved || !Same(sv, s_lastSaved)) {
+                    Save(sv); s_lastSaved = sv; s_haveLastSaved = true;
+                    ALog(std::format("sliders saved: {} {} {} {}", sv.v[0], sv.v[1], sv.v[2], sv.v[3]));
+                }
+                UObject* rec2 = FindRecord();
+                if (rec2) { WriteRecord(rec2, sv); }
+            } else {
+                ALog("slider event but could not find all four sliders");
+            }
+        }
+
+        static ULONGLONG s_lastMs = 0;
+        if (now - s_lastMs < 1000) return;
+        s_lastMs = now;
+
+        static UObject* s_rec = nullptr;
+        static Vol s_last;            // what we believe is stored / applied
+        static bool s_haveSaved = false;
+        static int s_applyTries = 0;
+        static bool s_pendingChange = false;
+
+        UObject* rec = FindRecord();
+        static bool s_loggedNoRec = false;
+        if (!rec) {
+            if (!s_loggedNoRec && now > 60000) { s_loggedNoRec = true; ALog("no live UOrionClientSettingsRecord found"); }
+            return;
+        }
+
+        if (rec != s_rec) {
+            {
+                UClientSettingsRecord* rr = reinterpret_cast<UClientSettingsRecord*>(rec);
+                ALog(std::format("record found {} mix={} classes={} {} {} {}", rec->GetFullName(),
+                    (const void*)rr->UserAudioSettingsSoundMix, (const void*)rr->UserMasterSoundClass,
+                    (const void*)rr->UserMusicSoundClass, (const void*)rr->UserVoiceSoundClass, (const void*)rr->UserOtherSoundClass));
+            }
+            s_rec = rec;
+            s_applyTries = 0;
+            s_pendingChange = false;
+            Vol saved;
+            s_haveSaved = Load(saved);
+            if (s_haveSaved) {
+                WriteRecord(rec, saved);
+                s_last = saved;
+                g_applyRec = rec; g_applyVol = saved;
+                Hooking::ProcInGameThread(ApplyOnGameThread);
+                ALog(std::format("restored saved volumes: {} {} {} {}", saved.v[0], saved.v[1], saved.v[2], saved.v[3]));
+            } else {
+                s_last = ReadRecord(rec);
+                ALog(std::format("no saved volumes yet; record floats: {} {} {} {}", s_last.v[0], s_last.v[1], s_last.v[2], s_last.v[3]));
+            }
+            return;
+        }
+
+        // The sound classes can load after the record does; retry the apply for a while until it sticks.
+        if (s_haveSaved && !g_applyOk && s_applyTries < 30) {
+            s_applyTries++;
+            g_applyRec = rec; g_applyVol = s_last;
+            Hooking::ProcInGameThread(ApplyOnGameThread);
+        }
+
+        const Vol cur = ReadRecord(rec);
+        if (!Same(cur, s_last)) {
+            if (!s_pendingChange) { s_pendingChange = true; return; }   // wait one more poll so a slider drag settles
+            s_pendingChange = false;
+            Save(cur);
+            s_last = cur; s_haveSaved = true; g_applyOk = true;
+            ALog(std::format("record changed, saved: {} {} {} {}", cur.v[0], cur.v[1], cur.v[2], cur.v[3]));
+        } else {
+            s_pendingChange = false;
+        }
+    }
+}
+
 void MainLoop() {
     bool hackApplied = false;
 
@@ -904,6 +1104,8 @@ void MainLoop() {
                 Hooking::ProcInGameThread(FixClientCardSpecs);
             }
         }
+
+        AudioPersist::Tick();
 
         Sleep(100);
     }
