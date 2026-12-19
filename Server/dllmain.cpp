@@ -2089,19 +2089,12 @@ namespace BotOrders {
         }
     }
 
-    // For messages without an AI event that do mark a place on the minimap.
-    static bool Translate(EMinimapLocation place, int team, Order& order) {
-        switch (place) {
-        case EMinimapLocation::PushLeft:       return Translate(EAITeamCommEvent::Attack_Left, team, order);
-        case EMinimapLocation::PushMiddle:     return Translate(EAITeamCommEvent::Attack_Middle, team, order);
-        case EMinimapLocation::PushRight:      return Translate(EAITeamCommEvent::Attack_Right, team, order);
-        case EMinimapLocation::DefendLeft:     return Translate(EAITeamCommEvent::Defend_Left, team, order);
-        case EMinimapLocation::DefendMiddle:   return Translate(EAITeamCommEvent::Defend_Middle, team, order);
-        case EMinimapLocation::DefendRight:    return Translate(EAITeamCommEvent::Defend_Right, team, order);
-        case EMinimapLocation::DefendCore:     order.kind = Kind::Defend; order.lane = -1; return true;
-        case EMinimapLocation::AttackOrbPrime: return Translate(EAITeamCommEvent::Attack_Orb, team, order);
-        default: return false;
-        }
+    // The game's data has no event for Retreat and Follow me, and a wrong one for Help mid.
+    static bool Translate(const std::string& message, EAITeamCommEvent event, int team, Order& order) {
+        if (message == "AlertRetreat")   event = EAITeamCommEvent::Retreat;
+        if (message == "NotifyFollowMe") event = EAITeamCommEvent::GroupUp;
+        if (message == "AlertHelp_Mid")  event = EAITeamCommEvent::NeedHelp;
+        return Translate(event, team, order);
     }
 
     static void Give(int team, Order order, APlayerState* issuer) {
@@ -2121,15 +2114,15 @@ namespace BotOrders {
         auto* ps = reinterpret_cast<AOrionPlayerController_Game*>(object)->PlayerState;
         if (!IsValidUE4Object(data) || !IsValidUE4Object(ps)) return;
         const int team = static_cast<int>(reinterpret_cast<AOrionPlayerState_Game*>(ps)->GetTeamNum());
+        if (team != 0 && team != 1) return;
+        const std::string message = reinterpret_cast<UObject*>(data)->GetName();
         Order order;
-        const bool known = (team == 0 || team == 1)
-            && (Translate(data->AITeamCommEvent, team, order)
-                || (data->bPingMinimap && Translate(data->MapPingLocation, team, order)));
-        std::cout << "[ORDER] message " << reinterpret_cast<UObject*>(data)->GetName()
-                  << " event=" << static_cast<int>(data->AITeamCommEvent)
-                  << " ping=" << data->bPingMinimap << " place=" << static_cast<int>(data->MapPingLocation)
-                  << " team=" << team << (known ? "" : " -> not an order") << std::endl;
+        const bool known = Translate(message, data->AITeamCommEvent, team, order);
+        const bool cancel = message == "NotifyCancel";
+        std::cout << "[ORDER] message " << message << " event=" << static_cast<int>(data->AITeamCommEvent)
+                  << " team=" << team << (known ? "" : cancel ? " -> cancel" : " -> not an order") << std::endl;
         if (known) Give(team, order, ps);
+        else if (cancel) s_orders[team].until = 0;
     }
 
     // {"team": 0, "event": 20, "player": "<PlayerState name>"}: event is an EAITeamCommEvent,
