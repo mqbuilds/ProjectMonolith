@@ -22,6 +22,10 @@
 #include <string>
 #include <fstream>
 #include <Windows.h>
+#ifndef _WINSOCKAPI_   // full Windows.h already brings Winsock 1.1, which is all StatsFeed needs
+#include <WinSock2.h>
+#endif
+#pragma comment(lib, "ws2_32.lib")
 #include <Psapi.h>
 #include <DbgHelp.h>
 #pragma comment(lib, "psapi.lib")
@@ -61,6 +65,8 @@ namespace ServerConfig {
     int   AutoStartMaxWaitSec      = 300;
     bool  AutoFillBots             = true;
     int   AutoStartDelaySec        = 15;
+
+    int   StatsFeedPort            = 7790;   // UDP on 127.0.0.1 only; 0 = off
 
     inline SDK::EAIBotDifficulty ParseDifficulty(const std::string& s) {
         std::string lo; lo.reserve(s.size());
@@ -140,6 +146,7 @@ namespace ServerConfig {
         readInt   ("auto_start_max_wait_sec",        AutoStartMaxWaitSec,      0, 86400);
         readBool  ("auto_fill_bots",                 AutoFillBots);
         readInt   ("auto_start_delay_sec",           AutoStartDelaySec,        0, 600);
+        readInt   ("stats_feed_port",                StatsFeedPort,            0, 65535);
 
         std::cout << "[CONFIG] Loaded server.json:" << std::endl
                   << "[CONFIG]   enable_buff_patch              = " << (EnableBuffPatch ? "true" : "false") << std::endl
@@ -1652,6 +1659,329 @@ namespace LocalCheats {
             if (StepRespawn(s_pending[i], dt)) s_pending.erase(s_pending.begin() + i);
             else i++;
         }
+    }
+}
+
+// Read-only stats probe: writes one JSON line per sample to stats_probe.jsonl.
+// Off unless a file named stats_probe.on exists next to the exe when the match starts.
+namespace StatsProbe {
+    static const float INTERVAL_SEC = 2.0f;
+
+    static Json::Value Vec(const FVector& v) {
+        Json::Value a(Json::arrayValue);
+        a.append(v.X); a.append(v.Y); a.append(v.Z);
+        return a;
+    }
+
+    static Json::Value Player(AOrionPlayerState_Game* ps) {
+        Json::Value p;
+        p["id"] = ps->PlayerId;
+        p["name"] = ps->PlayerName.ToString();
+        p["bot"] = ps->bIsABot != 0;
+        p["state"] = reinterpret_cast<UObject*>(ps)->GetName();
+        if (IsValidUE4Object(ps->TeamInfo)) p["team"] = static_cast<int>(ps->TeamInfo->TeamIndex);
+        if (IsValidUE4Object(ps->HeroDataSpec.HeroData))
+            p["hero"] = reinterpret_cast<UObject*>(ps->HeroDataSpec.HeroData)->GetName();
+
+        if (IsValidUE4Object(ps->CachedPawn)) {
+            p["pawn"] = ps->CachedPawn->GetName();
+            p["pos"] = Vec(ps->CachedPawn->K2_GetActorLocation());
+        }
+        if (IsValidUE4Object(ps->HealthSet)) {
+            p["hp"] = ps->HealthSet->Health;
+            p["hp_max"] = ps->HealthSet->MaxHealth;
+            p["shield"] = ps->HealthSet->Shield;
+        }
+        if (IsValidUE4Object(ps->EnergySet)) {
+            p["energy"] = ps->EnergySet->Energy;
+            p["energy_max"] = ps->EnergySet->MaxEnergy;
+        }
+        if (IsValidUE4Object(ps->XPSet)) {
+            p["level"] = ps->XPSet->CurrentLevel;
+            p["xp_total"] = ps->XPSet->TotalXP;
+            p["card_xp"] = ps->XPSet->CurrentTotalCardXP;
+            p["card_xp_networth"] = ps->XPSet->TotalCXPNetWorth;
+        }
+        if (IsValidUE4Object(ps->CombatSet)) {
+            p["base_power"] = ps->CombatSet->BasePower;
+            p["attack_rating"] = ps->CombatSet->AttackRating;
+        }
+        if (IsValidUE4Object(ps->ItemizationComponent)) {
+            p["cards_all"] = ps->ItemizationComponent->AllCards.Count();
+            p["cards_equipped"] = ps->ItemizationComponent->EquippedCards.Count();
+        }
+        p["score"] = ps->Score;
+        p["kill_streak"] = ps->KillStreakCount;
+        p["death_streak"] = ps->DeathStreakCount;
+        p["respawn_in"] = ps->TimeToRespawn;
+        p["ult_ready"] = ps->bIsUltimateReady;
+        p["points_unspent"] = ps->AbilityPointsUnspent;
+        p["damage_log"] = ps->ServerDamageLog.Count();
+        if (IsValidUE4Object(ps->LastKiller)) p["last_killer"] = ps->LastKiller->PlayerId;
+
+        Json::Value stats(Json::objectValue);
+        auto& list = ps->ReplicatedStats.PlayerStats;
+        if (list.Count() > 0 && list.Count() < 1000) {
+            for (int i = 0; i < list.Count(); i++) {
+                FPlayerStat& st = list[i];
+                Json::Value vals(Json::arrayValue);
+                for (int k = 0; k < 3; k++) vals.append(st.ValueArray[k]);
+                // The label may sit in the base tag or in the Tag member; keep entries apart either way.
+                std::string base = reinterpret_cast<FGameplayTag&>(st.Stat).TagName.ToString();
+                std::string member = st.Stat.Tag.TagName.ToString();
+                std::string key = base != "None" ? base : member != "None" ? member : "#" + std::to_string(i);
+                stats[key] = vals;
+            }
+        }
+        p["stats"] = stats;
+        p["stats_count"] = list.Count();
+
+        Json::Value tracked(Json::objectValue);
+        auto& mcp = ps->GameplayStats.TrackedStats;
+        if (mcp.Count() > 0 && mcp.Count() < 1000)
+            for (int i = 0; i < mcp.Count(); i++) tracked[mcp[i].StatName.ToString()] = mcp[i].Value;
+        p["tracked"] = tracked;
+        return p;
+    }
+
+    static void Sample(float matchTime) {
+        LARGE_INTEGER t0, t1, freq;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+
+        auto* gs = Globals::GetGameState<AOrionGameState_MOBA>();
+        if (!IsValidUE4Object(gs)) return;
+
+        Json::Value root;
+        root["t"] = matchTime;
+        root["elapsed"] = gs->ElapsedTime;
+        root["match_state"] = gs->MatchState.ToString();
+
+        Json::Value teams(Json::arrayValue);
+        for (int i = 0; i < gs->Teams.Count(); i++) {
+            AOrionTeamInfo* ti = gs->Teams[i];
+            if (!IsValidUE4Object(ti)) continue;
+            Json::Value t;
+            t["team"] = static_cast<int>(ti->TeamIndex);
+            t["kills"] = ti->TeamKills;
+            t["deaths"] = ti->TeamDeaths;
+            t["assists"] = ti->TeamAssists;
+            t["minions"] = ti->TeamMinionKills;
+            t["towers"] = ti->TeamTowerKills;
+            t["inhibitors"] = ti->TeamInhibitorKills;
+            t["dragons"] = ti->DragonKills;
+            teams.append(t);
+        }
+        root["teams"] = teams;
+
+        Json::Value players(Json::arrayValue);
+        for (int i = 0; i < gs->PlayerArray.Count(); i++) {
+            APlayerState* ps = gs->PlayerArray[i];
+            if (!IsValidUE4Object(ps) || !ps->IsA(AOrionPlayerState_Game::StaticClass())) continue;
+            players.append(Player(reinterpret_cast<AOrionPlayerState_Game*>(ps)));
+        }
+        root["players"] = players;
+
+        static bool boundsWritten = false;
+        if (!boundsWritten) {
+            boundsWritten = true;
+            for (AOrionMiniMapVolume* v : SDKUtils::GetAllObjectsOfType<AOrionMiniMapVolume>()) {
+                if (!IsValidUE4Object(v) || v->GetFullName().find("Default__") != std::string::npos) continue;
+                FVector origin{}, extent{};
+                v->GetActorBounds(false, &origin, &extent);
+                Json::Value m;
+                m["name"] = v->GetFullName();
+                m["origin"] = Vec(origin);
+                m["extent"] = Vec(extent);
+                if (IsValidUE4Object(v->MiniMapBackground)) m["image"] = v->MiniMapBackground->GetFullName();
+                if (IsValidUE4Object(v->LargeMiniMapBackground)) m["large_image"] = v->LargeMiniMapBackground->GetFullName();
+                for (int i = 0; i < v->MapRotations.Count() && i < 8; i++) {
+                    Json::Value r;
+                    r["team"] = static_cast<int>(v->MapRotations[i].TeamNum);
+                    r["rotation"] = v->MapRotations[i].Rotation;
+                    m["rotations"].append(r);
+                }
+                root["minimap"].append(m);
+            }
+        }
+
+        QueryPerformanceCounter(&t1);
+        root["cost_us"] = static_cast<int>((t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart);
+
+        std::ofstream out("stats_probe.jsonl", std::ios::app);
+        out << Json::FastWriter().write(root);
+    }
+
+    void Tick(float dt, bool matchStarted) {
+        if (!matchStarted) return;
+        static int enabled = -1;
+        if (enabled < 0) {
+            enabled = std::ifstream("stats_probe.on").good() ? 1 : 0;
+            if (enabled) std::cout << "[PROBE] stats probe ON -> stats_probe.jsonl" << std::endl;
+        }
+        if (!enabled) return;
+        static float matchTime = 0.0f, sinceSample = INTERVAL_SEC;
+        matchTime += dt;
+        sinceSample += dt;
+        if (sinceSample < INTERVAL_SEC) return;
+        sinceSample = 0.0f;
+        Sample(matchTime);
+    }
+}
+
+// Read-only live stats feed for a local dashboard. Sends JSON datagrams to 127.0.0.1:stats_feed_port.
+//   "pos"  10x per second: hero positions and health
+//   "full"  2x per second: everything the scoreboard needs (only stats that are not zero)
+// The socket is non-blocking and UDP needs no listener, so the game never waits for the dashboard.
+namespace StatsFeed {
+    static const float POS_INTERVAL = 0.1f;
+    static const float FULL_INTERVAL = 0.5f;
+
+    static SOCKET s_socket = INVALID_SOCKET;
+    static sockaddr_in s_target{};
+    static std::string s_session;
+
+    static bool Open(int port) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+        s_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s_socket == INVALID_SOCKET) return false;
+        u_long nonBlocking = 1;
+        ioctlsocket(s_socket, FIONBIO, &nonBlocking);
+        s_target.sin_family = AF_INET;
+        s_target.sin_port = htons(static_cast<u_short>(port));
+        s_target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        s_session = std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64());
+        return true;
+    }
+
+    static void Send(const Json::Value& msg) {
+        const std::string text = Json::FastWriter().write(msg);
+        sendto(s_socket, text.c_str(), static_cast<int>(text.size()), 0,
+               reinterpret_cast<const sockaddr*>(&s_target), sizeof(s_target));
+    }
+
+    // Stat label without "GameplayStat.", or empty for labels the dashboard has no use for.
+    // Cached per name, because FName::ToString is slow and there are 138 stats per hero.
+    static const std::string& StatLabel(const FName& name) {
+        static std::unordered_map<int32, std::string> cache;
+        auto it = cache.find(name.ComparisonIndex);
+        if (it != cache.end()) return it->second;
+        std::string label = name.ToString();
+        const std::string prefix = "GameplayStat.";
+        if (label.rfind(prefix, 0) != 0) label.clear();
+        else label = label.substr(prefix.size());
+        if (label.rfind("match.tip", 0) == 0 || label.rfind("tutorial", 0) == 0) label.clear();
+        return cache.emplace(name.ComparisonIndex, label).first->second;
+    }
+
+    static Json::Value Hero(AOrionPlayerState_Game* ps, bool full) {
+        Json::Value p;
+        p["state"] = reinterpret_cast<UObject*>(ps)->GetName();
+        if (IsValidUE4Object(ps->CachedPawn)) {
+            const FVector v = ps->CachedPawn->K2_GetActorLocation();
+            p["pos"].append(static_cast<int>(v.X));
+            p["pos"].append(static_cast<int>(v.Y));
+        }
+        if (IsValidUE4Object(ps->HealthSet)) p["hp"] = static_cast<int>(std::ceil(ps->HealthSet->Health));
+        if (!full) return p;
+
+        p["name"] = ps->PlayerName.ToString();
+        p["bot"] = ps->bIsABot != 0;
+        p["team"] = static_cast<int>(ps->TeamInfo->TeamIndex);
+        p["hero"] = reinterpret_cast<UObject*>(ps->HeroDataSpec.HeroData)->GetName();
+        if (IsValidUE4Object(ps->HealthSet)) {
+            p["hp_max"] = static_cast<int>(ps->HealthSet->MaxHealth);
+            p["shield"] = static_cast<int>(ps->HealthSet->Shield);
+        }
+        if (IsValidUE4Object(ps->EnergySet)) {
+            p["energy"] = static_cast<int>(ps->EnergySet->Energy);
+            p["energy_max"] = static_cast<int>(ps->EnergySet->MaxEnergy);
+        }
+        if (IsValidUE4Object(ps->XPSet)) {
+            p["level"] = static_cast<int>(ps->XPSet->CurrentLevel);
+            p["card_xp"] = static_cast<int>(ps->XPSet->CurrentTotalCardXP);
+            p["card_xp_networth"] = static_cast<int>(ps->XPSet->TotalCXPNetWorth);
+        }
+        p["ult_ready"] = ps->bIsUltimateReady;
+        p["respawn_left"] = ps->GetTimeLeftToRespawn();
+        if (IsValidUE4Object(ps->LastKiller))
+            p["last_killer"] = reinterpret_cast<UObject*>(ps->LastKiller)->GetName();
+
+        Json::Value stats(Json::objectValue);
+        auto& list = ps->ReplicatedStats.PlayerStats;
+        if (list.Count() > 0 && list.Count() < 1000) {
+            for (int i = 0; i < list.Count(); i++) {
+                if (list[i].ValueArray[0] == 0) continue;
+                const std::string& label = StatLabel(reinterpret_cast<FGameplayTag&>(list[i].Stat).TagName);
+                if (!label.empty()) stats[label] = list[i].ValueArray[0];
+            }
+        }
+        p["stats"] = stats;
+        return p;
+    }
+
+    static void Sample(float matchTime, bool full) {
+        LARGE_INTEGER t0, t1, freq;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+
+        auto* gs = Globals::GetGameState<AOrionGameState_MOBA>();
+        if (!IsValidUE4Object(gs)) return;
+        Json::Value root;
+        root["type"] = full ? "full" : "pos";
+        root["session"] = s_session;
+        root["t"] = matchTime;
+        root["players"] = Json::Value(Json::arrayValue);
+        for (int i = 0; i < gs->PlayerArray.Count(); i++) {
+            APlayerState* base = gs->PlayerArray[i];
+            if (!IsValidUE4Object(base) || !base->IsA(AOrionPlayerState_Game::StaticClass())) continue;
+            auto* ps = reinterpret_cast<AOrionPlayerState_Game*>(base);
+            if (!IsValidUE4Object(ps->TeamInfo) || !IsValidUE4Object(ps->HeroDataSpec.HeroData)) continue;
+            if (static_cast<int>(ps->TeamInfo->TeamIndex) > 1) continue;   // red and blue only
+            root["players"].append(Hero(ps, full));
+        }
+        if (full) {
+            root["elapsed"] = gs->ElapsedTime;
+            root["match_state"] = gs->MatchState.ToString();
+            root["winner"] = static_cast<int>(gs->WinningTeamNum);
+            root["teams"] = Json::Value(Json::arrayValue);
+            for (int i = 0; i < gs->Teams.Count(); i++) {
+                AOrionTeamInfo* ti = gs->Teams[i];
+                if (!IsValidUE4Object(ti) || static_cast<int>(ti->TeamIndex) > 1) continue;
+                Json::Value t;
+                t["team"] = static_cast<int>(ti->TeamIndex);
+                t["kills"] = ti->TeamKills;
+                t["deaths"] = ti->TeamDeaths;
+                t["assists"] = ti->TeamAssists;
+                t["minions"] = ti->TeamMinionKills;
+                t["towers"] = ti->TeamTowerKills;
+                t["inhibitors"] = ti->TeamInhibitorKills;
+                t["dragons"] = ti->DragonKills;
+                root["teams"].append(t);
+            }
+        }
+        QueryPerformanceCounter(&t1);
+        root["cost_us"] = static_cast<int>((t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart);
+        Send(root);
+    }
+
+    void Tick(float dt, bool matchStarted) {
+        static bool tried = false;
+        static float matchTime = 0.0f, sincePos = 0.0f, sinceFull = FULL_INTERVAL;
+        if (!matchStarted || ServerConfig::StatsFeedPort == 0) return;
+        if (!tried) {
+            tried = true;
+            const bool ok = Open(ServerConfig::StatsFeedPort);
+            std::cout << "[FEED] live stats feed " << (ok ? "-> udp 127.0.0.1:" : "FAILED to open, port ")
+                      << ServerConfig::StatsFeedPort << std::endl;
+        }
+        if (s_socket == INVALID_SOCKET) return;
+        matchTime += dt;
+        sincePos += dt;
+        sinceFull += dt;
+        if (sinceFull >= FULL_INTERVAL) { sinceFull = sincePos = 0.0f; Sample(matchTime, true); }
+        else if (sincePos >= POS_INTERVAL) { sincePos = 0.0f; Sample(matchTime, false); }
     }
 }
 
@@ -4774,6 +5104,8 @@ namespace Hooking {
             }
 
             LocalCheats::Tick(deltatime, matchStarted);
+            StatsProbe::Tick(deltatime, matchStarted);
+            StatsFeed::Tick(deltatime, matchStarted);
 
             if (matchStarted) {
                 automationTimer += deltatime;
