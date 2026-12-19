@@ -52,6 +52,12 @@ namespace ServerConfig {
 
     int   NetClientRate            = 50000;
 
+    bool  AutoStartEnabled         = false;
+    int   AutoStartMinPlayers      = 1;
+    int   AutoStartMaxWaitSec      = 300;
+    bool  AutoFillBots             = true;
+    int   AutoStartDelaySec        = 15;
+
     inline SDK::EAIBotDifficulty ParseDifficulty(const std::string& s) {
         std::string lo; lo.reserve(s.size());
         for (char c : s) lo.push_back((char)std::tolower((unsigned char)c));
@@ -125,6 +131,11 @@ namespace ServerConfig {
         readFloat ("boss_stat_epsilon",              BossStatEpsilon,          0.0f,  1000.0f);
         readFloat ("boss_periodic_log_interval_sec", BossPeriodicLogInterval,  1.0f,  3600.0f);
         readInt   ("net_client_rate",                NetClientRate,            10000, 10000000);
+        readBool  ("auto_start_enabled",             AutoStartEnabled);
+        readInt   ("auto_start_min_players",         AutoStartMinPlayers,      0, 10);
+        readInt   ("auto_start_max_wait_sec",        AutoStartMaxWaitSec,      0, 86400);
+        readBool  ("auto_fill_bots",                 AutoFillBots);
+        readInt   ("auto_start_delay_sec",           AutoStartDelaySec,        0, 600);
 
         std::cout << "[CONFIG] Loaded server.json:" << std::endl
                   << "[CONFIG]   enable_buff_patch              = " << (EnableBuffPatch ? "true" : "false") << std::endl
@@ -139,7 +150,12 @@ namespace ServerConfig {
                   << "[CONFIG]   boss_attack_mult               = " << BossAttackMult << std::endl
                   << "[CONFIG]   boss_stat_epsilon              = " << BossStatEpsilon << std::endl
                   << "[CONFIG]   boss_periodic_log_interval_sec = " << BossPeriodicLogInterval << std::endl
-                  << "[CONFIG]   net_client_rate                = " << NetClientRate << std::endl;
+                  << "[CONFIG]   net_client_rate                = " << NetClientRate << std::endl
+                  << "[CONFIG]   auto_start_enabled             = " << (AutoStartEnabled ? "true" : "false") << std::endl
+                  << "[CONFIG]   auto_start_min_players         = " << AutoStartMinPlayers << std::endl
+                  << "[CONFIG]   auto_start_max_wait_sec        = " << AutoStartMaxWaitSec << std::endl
+                  << "[CONFIG]   auto_fill_bots                 = " << (AutoFillBots ? "true" : "false") << std::endl
+                  << "[CONFIG]   auto_start_delay_sec           = " << AutoStartDelaySec << std::endl;
     }
 }
 
@@ -3226,7 +3242,82 @@ namespace Hooking {
         static bool waitingForLanes = false;
         static float laneTimer = 0.0f;
 
-        if (GetAsyncKeyState(VK_F1) && !didTheFunny) {
+        enum class AutoPhase { WaitPlayers, Settle, WaitLanes, Countdown, Done };
+        static AutoPhase autoPhase = AutoPhase::WaitPlayers;
+        static float autoTimer = 0.0f;
+        static float autoLogTimer = 0.0f;
+        static const float AUTO_SETTLE_SEC = 10.0f;
+        bool autoFill = false;
+        bool autoStart = false;
+
+        if (ServerConfig::AutoStartEnabled && mapInit && autoPhase != AutoPhase::Done) {
+            autoTimer += deltatime;
+
+            if (autoPhase == AutoPhase::WaitPlayers) {
+                int players = 0;
+                if (UNetDriver* driver = Networking::GetNetDriver()) {
+                    for (int i = 0; i < driver->ClientConnections.Count(); i++) {
+                        UNetConnection* conn = driver->ClientConnections[i];
+                        if (conn && conn->PlayerController) players++;
+                    }
+                }
+
+                const bool enough = players >= ServerConfig::AutoStartMinPlayers;
+                const bool timedOut = ServerConfig::AutoStartMaxWaitSec > 0
+                                   && autoTimer >= ServerConfig::AutoStartMaxWaitSec;
+
+                autoLogTimer += deltatime;
+                if (enough || timedOut) {
+                    std::cout << "[AUTO] " << (enough ? "Enough players" : "Max wait reached")
+                              << " (" << players << "/" << ServerConfig::AutoStartMinPlayers
+                              << ") - continuing in " << AUTO_SETTLE_SEC << " s" << std::endl;
+                    autoPhase = AutoPhase::Settle;
+                    autoTimer = 0.0f;
+                }
+                else if (autoLogTimer >= 30.0f) {
+                    autoLogTimer = 0.0f;
+                    std::cout << "[AUTO] Waiting for players (" << players << "/"
+                              << ServerConfig::AutoStartMinPlayers << ")" << std::endl;
+                }
+            }
+            else if (autoPhase == AutoPhase::Settle) {
+                if (autoTimer >= AUTO_SETTLE_SEC) {
+                    if (ServerConfig::AutoFillBots) {
+                        std::cout << "[AUTO] Filling free slots with bots (same as F1)" << std::endl;
+                        autoFill = true;
+                        autoPhase = AutoPhase::WaitLanes;
+                    }
+                    else {
+                        std::cout << "[AUTO] Bot fill is off - starting in "
+                                  << ServerConfig::AutoStartDelaySec << " s" << std::endl;
+                        autoPhase = AutoPhase::Countdown;
+                    }
+                    autoTimer = 0.0f;
+                }
+            }
+            else if (autoPhase == AutoPhase::WaitLanes) {
+                if (ailogic) {
+                    std::cout << "[AUTO] Lane step done - starting in "
+                              << ServerConfig::AutoStartDelaySec << " s" << std::endl;
+                    autoPhase = AutoPhase::Countdown;
+                    autoTimer = 0.0f;
+                }
+                else if (!didTheFunny && autoTimer >= 5.0f) {
+                    std::cout << "[AUTO] Bot fill failed - retrying" << std::endl;
+                    autoFill = true;
+                    autoTimer = 0.0f;
+                }
+            }
+            else if (autoPhase == AutoPhase::Countdown) {
+                if (autoTimer >= ServerConfig::AutoStartDelaySec) {
+                    std::cout << "[AUTO] Starting match (same as F9)" << std::endl;
+                    autoStart = true;
+                    autoPhase = AutoPhase::Done;
+                }
+            }
+        }
+
+        if ((GetAsyncKeyState(VK_F1) || autoFill) && !didTheFunny) {
             didTheFunny = true;
             GBotRoles.clear();
             ShadowBots.clear();
@@ -4437,7 +4528,7 @@ namespace Hooking {
             static bool aiCommanderTriggered = false;
 
 
-            if (GetAsyncKeyState(VK_F9) && !matchStarted) {
+            if ((GetAsyncKeyState(VK_F9) || autoStart) && !matchStarted) {
                 matchStarted = true;
                 GameLogic::StartMatch();
 
@@ -15049,6 +15140,17 @@ void InitConsole() {
     FILE* fc = nullptr;
     freopen_s(&fc, "CONOUT$", "w", stdout);
 
+    if (strstr(GetCommandLineA(), "-nullrhi")) {
+        HANDLE conIn = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, 0, nullptr);
+        if (conIn != INVALID_HANDLE_VALUE) {
+            DWORD mode = 0;
+            if (GetConsoleMode(conIn, &mode))
+                SetConsoleMode(conIn, (mode & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS);
+            CloseHandle(conIn);
+        }
+    }
+
     char logPath[MAX_PATH] = { 0 };
     HMODULE hSelf = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -15119,10 +15221,8 @@ void Main() {
     Hooking::InitHooking();
 
 
-    Sleep(1 * 1000 * 1000 * 1000);
-
     while (true) {
-
+        Sleep(INFINITE);
     }
 }
 

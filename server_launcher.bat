@@ -251,6 +251,80 @@ echo  -^> Upload budget per player: !NETRATE! bytes/s
 echo.
 
 REM ---------------------------------------------------------------------------
+REM  6) UNATTENDED MATCH START  (auto_start_*, auto_fill_bots)
+REM     Off (default): you press F1 and F9 yourself, as before.
+REM ---------------------------------------------------------------------------
+set "AUTOSTART=false"
+set "AUTOMIN=1"
+set "AUTOWAIT=300"
+set "AUTOFILL=true"
+set "AUTODELAY=15"
+
+:askAuto
+set "AUTOCHOICE="
+set /p "AUTOCHOICE=Start the match automatically?  [1] NO (press F1/F9)  [2] YES  (Enter=no): "
+if not defined AUTOCHOICE goto autoOK
+if "!AUTOCHOICE!"=="1" goto autoOK
+if not "!AUTOCHOICE!"=="2" (
+    echo   ^>^> Invalid choice. Enter 1 or 2.
+    goto askAuto
+)
+set "AUTOSTART=true"
+
+:askAutoMin
+set "IN_AM="
+set /p "IN_AM=Players to wait for (0-10, Enter=1): "
+if not defined IN_AM goto autoMinOK
+call :ValidInt "!IN_AM!" 10
+if "!ERR!"=="1" ( echo   ^>^> Invalid. Enter a whole number from 0 to 10. & goto askAutoMin )
+set "AUTOMIN=!IN_AM!"
+:autoMinOK
+
+:askAutoWait
+set "IN_AW="
+set /p "IN_AW=Start anyway after how many seconds (0 = never, Enter=300): "
+if not defined IN_AW goto autoWaitOK
+call :ValidInt "!IN_AW!" 86400
+if "!ERR!"=="1" ( echo   ^>^> Invalid. Enter a whole number from 0 to 86400. & goto askAutoWait )
+set "AUTOWAIT=!IN_AW!"
+:autoWaitOK
+
+:askAutoFill
+set "IN_FILL="
+set /p "IN_FILL=Fill free slots with bots?  [1] YES  [2] NO  (Enter=yes): "
+if not defined IN_FILL goto autoFillOK
+if "!IN_FILL!"=="1" goto autoFillOK
+if not "!IN_FILL!"=="2" (
+    echo   ^>^> Invalid choice. Enter 1 or 2.
+    goto askAutoFill
+)
+set "AUTOFILL=false"
+:autoFillOK
+:autoOK
+echo  -^> Automatic start: !AUTOSTART!
+echo.
+
+REM ---------------------------------------------------------------------------
+REM  7) RUN WITHOUT RENDERING  (launch flags, not stored in server.json)
+REM     Off (default): the server opens a game window, as before.
+REM ---------------------------------------------------------------------------
+set "HEADLESSARGS="
+
+:askHeadless
+set "HLCHOICE="
+set /p "HLCHOICE=Run without rendering, for a VPS?  [1] NO  [2] YES  (Enter=no): "
+if not defined HLCHOICE goto headlessOK
+if "!HLCHOICE!"=="1" goto headlessOK
+if not "!HLCHOICE!"=="2" (
+    echo   ^>^> Invalid choice. Enter 1 or 2.
+    goto askHeadless
+)
+set "HEADLESSARGS=-nullrhi -nosound -unattended"
+:headlessOK
+if defined HEADLESSARGS ( echo  -^> Rendering: OFF ) else ( echo  -^> Rendering: ON )
+echo.
+
+REM ---------------------------------------------------------------------------
 REM  WRITE server.json   (periodic log interval fixed at 60.0)
 REM ---------------------------------------------------------------------------
 (
@@ -267,6 +341,11 @@ echo     "boss_maxhp_mult":                !BMAXHP!,
 echo     "boss_attack_mult":               !BATTACK!,
 echo     "boss_stat_epsilon":              !BEPS!,
 echo     "net_client_rate":                !NETRATE!,
+echo     "auto_start_enabled":             !AUTOSTART!,
+echo     "auto_start_min_players":         !AUTOMIN!,
+echo     "auto_start_max_wait_sec":        !AUTOWAIT!,
+echo     "auto_fill_bots":                 !AUTOFILL!,
+echo     "auto_start_delay_sec":           !AUTODELAY!,
 echo     "boss_periodic_log_interval_sec": 60.0
 echo }
 ) > "%SCONFIG%"
@@ -286,8 +365,11 @@ if not exist "%~dp0%SERVEREXE%" (
     exit /b 1
 )
 
+REM rematch.bat starts the server again with these same arguments.
+> "%~dp0server_args.txt" echo -epicportal -log !HEADLESSARGS!
+
 echo Launching server...
-start "" "%~dp0%SERVEREXE%" -epicportal -log
+start "" "%~dp0%SERVEREXE%" -epicportal -log !HEADLESSARGS!
 echo Done.
 timeout /t 3 >nul
 endlocal
@@ -301,6 +383,18 @@ REM  %~1 = candidate ; ERR=0 if positive integer or decimal (dot), else ERR=1
 set "_v=%~1"
 echo(%_v%| findstr /r /c:"^[0-9][0-9]*$" /c:"^[0-9][0-9]*\.[0-9][0-9]*$" >nul
 if errorlevel 1 ( set "ERR=1" ) else ( set "ERR=0" )
+goto :eof
+
+:ValidInt
+REM  %~1 = candidate, %~2 = maximum ; ERR=0 only for a whole number 0 .. maximum.
+REM  No leading zero (cmd would read it as octal), max 5 digits (no overflow).
+set "_v=%~1"
+set "ERR=1"
+echo(%_v%| findstr /r /c:"^0$" /c:"^[1-9][0-9]*$" >nul
+if errorlevel 1 goto :eof
+if not "%_v:~5%"=="" goto :eof
+if %_v% GTR %~2 goto :eof
+set "ERR=0"
 goto :eof
 
 :LeqHalf
