@@ -22,6 +22,10 @@
 #include <string>
 #include <fstream>
 #include <Windows.h>
+#include <Psapi.h>
+#include <DbgHelp.h>
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "dbghelp.lib")
 #include <setjmp.h>
 
 #include "MinHook/include/MinHook.h"
@@ -1524,6 +1528,129 @@ namespace Networking {
         if (actors) {
             if (actors->Data) EngineLogic::Free(actors->Data);
             EngineLogic::Free(actors);
+        }
+    }
+}
+
+// Local-play cheat: F10 respawns every connected human's hero at its base, alive or dead.
+// An alive hero is killed with ServerSuicide first; once it is dead, GameModeBase::RestartPlayer
+// spawns a fresh one. Runs on the game thread from GameEngineTickHook.
+namespace LocalCheats {
+    static const int RESPAWN_KEY = VK_F10;
+    static const float KILL_WAIT_SEC = 1.0f;      // how long ServerSuicide gets before the fallback
+    static const float UNPOSSESS_WAIT_SEC = 2.0f; // how long the dead pawn may stay possessed
+    static const float GIVE_UP_SEC = 6.0f;
+
+    struct PendingRespawn {
+        AOrionPlayerController_Game* PC;
+        APawn* OldPawn;
+        float Waited;
+        float DeadFor;
+        bool FallbackKillSent;
+    };
+    static std::vector<PendingRespawn> s_pending;
+
+    static bool IsHeroAlive(APawn* pawn) {
+        if (!pawn || !IsValidUE4Object(pawn)) return false;
+        uint8_t flags = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(pawn) + 0x09E8);
+        return ((flags >> 2) & 1) == 0;
+    }
+
+    static std::string PawnName(APawn* pawn) {
+        return (pawn && IsValidUE4Object(pawn)) ? pawn->GetName() : std::string("<none>");
+    }
+
+    static void QueueRespawnForHumans() {
+        UNetDriver* driver = Networking::GetNetDriver();
+        if (!driver) {
+            std::cout << "[CHEAT] F10: no net driver, nothing to respawn" << std::endl;
+            return;
+        }
+        for (int i = 0; i < driver->ClientConnections.Count(); i++) {
+            UNetConnection* conn = driver->ClientConnections[i];
+            if (!conn || !conn->PlayerController || !IsValidUE4Object(conn->PlayerController)) continue;
+            if (!conn->PlayerController->IsA(AOrionPlayerController_Game::StaticClass())) continue;
+            auto* PC = reinterpret_cast<AOrionPlayerController_Game*>(conn->PlayerController);
+
+            bool alreadyPending = false;
+            for (const PendingRespawn& p : s_pending) if (p.PC == PC) alreadyPending = true;
+            if (alreadyPending) continue;
+
+            APawn* pawn = PC->Pawn;
+            const bool alive = IsHeroAlive(pawn);
+            std::cout << "[CHEAT] F10: respawn " << PC->GetName() << " (hero " << PawnName(pawn)
+                      << (alive ? ", alive -> ServerSuicide" : ", already dead") << ")" << std::endl;
+            if (alive) PC->ServerSuicide();
+            s_pending.push_back({ PC, pawn, 0.0f, 0.0f, false });
+        }
+    }
+
+    // Returns true when this entry is finished (respawned or given up).
+    static bool StepRespawn(PendingRespawn& p, float dt) {
+        p.Waited += dt;
+        if (!IsValidUE4Object(p.PC)) return true;
+        AOrionPlayerController_Game* PC = p.PC;
+        APawn* pawn = PC->Pawn;
+
+        if (IsHeroAlive(pawn) && pawn != p.OldPawn) {
+            // The game's own respawn got there first (e.g. timer was already at 0).
+            std::cout << "[CHEAT] Respawn: " << PC->GetName() << " already has a new hero " << PawnName(pawn) << std::endl;
+            return true;
+        }
+
+        if (IsHeroAlive(pawn)) {
+            if (p.Waited >= KILL_WAIT_SEC && !p.FallbackKillSent) {
+                p.FallbackKillSent = true;
+                std::cout << "[CHEAT] Respawn: ServerSuicide did not kill " << PawnName(pawn)
+                          << ", trying SetHealthCheat(0)" << std::endl;
+                PC->SetHealthCheat(reinterpret_cast<AOrionChar*>(pawn), 0.0f);
+            }
+            if (p.Waited >= GIVE_UP_SEC) {
+                std::cout << "[CHEAT] Respawn: gave up, hero " << PawnName(pawn) << " would not die" << std::endl;
+                return true;
+            }
+            return false;
+        }
+
+        // Hero is dead (or gone). RestartPlayer only spawns a new pawn if the controller holds none.
+        p.DeadFor += dt;
+        if (pawn) {
+            if (p.DeadFor < UNPOSSESS_WAIT_SEC) return false;
+            std::cout << "[CHEAT] Respawn: dead hero still possessed after " << UNPOSSESS_WAIT_SEC
+                      << " s, calling UnPossess" << std::endl;
+            PC->UnPossess();
+            if (PC->Pawn) {
+                std::cout << "[CHEAT] Respawn: UnPossess failed, gave up" << std::endl;
+                return true;
+            }
+        }
+
+        AGameModeBase* GM = Globals::GetGameMode<AGameModeBase>();
+        if (!GM || !IsValidUE4Object(GM)) {
+            std::cout << "[CHEAT] Respawn: no game mode, gave up" << std::endl;
+            return true;
+        }
+        GM->RestartPlayer(PC);
+        APawn* newPawn = PC->Pawn;
+        if (IsHeroAlive(newPawn))
+            std::cout << "[CHEAT] Respawn OK: " << PC->GetName() << " -> " << PawnName(newPawn) << std::endl;
+        else
+            std::cout << "[CHEAT] Respawn: RestartPlayer gave no living hero (pawn " << PawnName(newPawn) << ")" << std::endl;
+        return true;
+    }
+
+    void Tick(float dt, bool matchStarted) {
+        static bool wasDown = false;
+        const bool down = (GetAsyncKeyState(RESPAWN_KEY) & 0x8000) != 0;
+        if (down && !wasDown) {
+            if (matchStarted) QueueRespawnForHumans();
+            else std::cout << "[CHEAT] F10: match not started yet, respawn ignored" << std::endl;
+        }
+        wasDown = down;
+
+        for (size_t i = 0; i < s_pending.size();) {
+            if (StepRespawn(s_pending[i], dt)) s_pending.erase(s_pending.begin() + i);
+            else i++;
         }
     }
 }
@@ -3063,10 +3190,115 @@ namespace Hooking {
 
     static volatile int s_vehCatchCount = 0;
 
+    // ---- Stall sampler (diagnostic) -------------------------------------------------------------
+    // While one tick runs for >250 ms, a watchdog thread briefly suspends the game thread, copies the top of its
+    // stack, and logs which of our source lines are on it. Output: [STALL-SAMPLE] lines in the server console log.
+    static volatile ULONGLONG g_tickBeginMs = 0;
+    static volatile DWORD g_gameTid = 0;
+
+    static bool SamplerCopyStack(uint64_t* dst, uint64_t rsp) {
+        __try { memcpy(dst, reinterpret_cast<void*>(rsp), 512 * sizeof(uint64_t)); return true; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+
+    static DWORD WINAPI StallSamplerThread(LPVOID) {
+        HMODULE hSelf = nullptr;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&StallSamplerThread), &hSelf);
+        char dllPath[MAX_PATH] = {0};
+        GetModuleFileNameA(hSelf, dllPath, MAX_PATH);
+        MODULEINFO mi{};
+        GetModuleInformation(GetCurrentProcess(), hSelf, &mi, sizeof(mi));
+        const uintptr_t base = reinterpret_cast<uintptr_t>(hSelf);
+        const uintptr_t endAddr = base + mi.SizeOfImage;
+
+        HANDLE proc = GetCurrentProcess();
+        SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+        SymInitialize(proc, nullptr, FALSE);
+        SymLoadModuleEx(proc, nullptr, dllPath, "Server", base, mi.SizeOfImage, nullptr, 0);
+
+        int samplesThisStall = 0;
+        ULONGLONG lastBegin = 0;
+        for (;;) {
+            Sleep(60);
+            const ULONGLONG begin = g_tickBeginMs;
+            const DWORD tid = g_gameTid;
+            if (!begin || !tid) continue;
+            const ULONGLONG now = GetTickCount64();
+            if (begin != lastBegin) { lastBegin = begin; samplesThisStall = 0; }
+            if (now - begin < 250 || now - begin > 20000 || samplesThisStall >= 6) continue;
+
+            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+            if (!th) continue;
+            uint64_t stackCopy[512];
+            size_t copied = 0;
+            uint64_t rip = 0;
+            if (SuspendThread(th) != (DWORD)-1) {
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+                if (GetThreadContext(th, &ctx)) {
+                    rip = ctx.Rip;
+                    copied = SamplerCopyStack(stackCopy, ctx.Rsp) ? 512 : 0;
+                }
+                ResumeThread(th);
+            }
+            CloseHandle(th);
+            if (!rip) continue;
+            samplesThisStall++;
+
+            std::ostringstream out;
+            out << "[STALL-SAMPLE] +" << (now - begin) << "ms";
+            HMODULE ripMod = nullptr;
+            char ripName[MAX_PATH] = {0};
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCSTR>(rip), &ripMod) && ripMod)
+                GetModuleFileNameA(ripMod, ripName, MAX_PATH);
+            const char* ripShort = strrchr(ripName, '\\');
+            out << " top=" << (ripShort ? ripShort + 1 : ripName) << "+0x" << std::hex << (rip - reinterpret_cast<uintptr_t>(ripMod)) << std::dec;
+            int shown = 0;
+            for (size_t i = 0; i < copied && shown < 6; i++) {
+                const uint64_t v = stackCopy[i];
+                if (v < base || v >= endAddr) continue;
+                IMAGEHLP_LINE64 line{}; line.SizeOfStruct = sizeof(line);
+                DWORD disp = 0;
+                if (SymGetLineFromAddr64(proc, v - 1, &disp, &line)) {
+                    const char* f = strrchr(line.FileName, '\\');
+                    const std::string fn = f ? f + 1 : line.FileName;
+                    // Skip SDK/STL helper frames (GetFullName, string building, ...) so the actual caller shows.
+                    if (fn.size() > 13 && fn.compare(fn.size() - 13, 13, "_functions.cpp") == 0) continue;
+                    if (fn == "Basic.hpp" || fn == "UnrealContainers.h" || fn == "xstring" || fn == "new_scalar.cpp"
+                        || fn == "xmemory" || fn == "vector" || fn == "xutility" || fn == "string") continue;
+                    out << " | " << fn << ":" << line.LineNumber;
+                } else {
+                    out << " | Server+0x" << std::hex << (v - base) << std::dec;
+                }
+                shown++;
+            }
+            std::cout << out.str() << std::endl;
+        }
+        return 0;
+    }
+
+    static double s_lastPreMs = 0.0, s_lastEngMs = 0.0;
+    static double QpcMs() {
+        static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+        LARGE_INTEGER c; QueryPerformanceCounter(&c);
+        return 1000.0 * (double)c.QuadPart / (double)f.QuadPart;
+    }
+
     int GameEngineTickHook(UGameEngine* gameengine, float deltatime, char a3) {
+        const double tickStartMs = QpcMs();
+        g_gameTid = GetCurrentThreadId();
+        g_tickBeginMs = GetTickCount64();
+        {
+            static bool s_samplerStarted = false;
+            if (!s_samplerStarted) { s_samplerStarted = true; CreateThread(nullptr, 0, StallSamplerThread, nullptr, 0, nullptr); }
+        }
 
         if (deltatime > 0.2f) {
-            std::cout << "[SERVER-HITCH] " << ServerTimeStamp() << " Tick " << deltatime << " s" << std::endl;
+            // deltatime is the previous frame; s_last* are that frame's split: our hook code vs the engine tick.
+            std::cout << "[SERVER-HITCH] " << ServerTimeStamp() << " Tick " << deltatime << " s"
+                      << " (prev frame: hook " << (int)s_lastPreMs << " ms, engine " << (int)s_lastEngMs << " ms)" << std::endl;
         }
 
         if (s_vehCatchCount > 0) {
@@ -4541,6 +4773,8 @@ namespace Hooking {
                 std::cout << "[HOST] F9: Match gestartet! Automatisierungs-Protokoll laeuft an..." << std::endl;
             }
 
+            LocalCheats::Tick(deltatime, matchStarted);
+
             if (matchStarted) {
                 automationTimer += deltatime;
 
@@ -4557,10 +4791,20 @@ namespace Hooking {
                     static UFunction* setDamagedFunc = nullptr;
                     static UFunction* setHiddenFunc = nullptr;
 
-                    if (!setLocFunc) setLocFunc = UObject::FindObject<UFunction>("Function Engine.Actor.K2_SetActorLocation");
-                    if (!setCollisionFunc) setCollisionFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetActorEnableCollision");
-                    if (!setDamagedFunc) setDamagedFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetCanBeDamaged");
-                    if (!setHiddenFunc) setHiddenFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetActorHiddenInGame");
+                    // Look these up once only: a missing function (SetCanBeDamaged does not exist in
+                    // this engine version) made FindObject scan all objects every 0.25 s, ~0.8 s per tick.
+                    static bool shadowFuncsLookedUp = false;
+                    if (!shadowFuncsLookedUp) {
+                        shadowFuncsLookedUp = true;
+                        setLocFunc = UObject::FindObject<UFunction>("Function Engine.Actor.K2_SetActorLocation");
+                        setCollisionFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetActorEnableCollision");
+                        setDamagedFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetCanBeDamaged");
+                        setHiddenFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetActorHiddenInGame");
+                        std::cout << "[HOST] Shadow-bot functions: SetLocation=" << (setLocFunc ? "ok" : "MISSING")
+                                  << " Collision=" << (setCollisionFunc ? "ok" : "MISSING")
+                                  << " CanBeDamaged=" << (setDamagedFunc ? "ok" : "MISSING")
+                                  << " Hidden=" << (setHiddenFunc ? "ok" : "MISSING") << std::endl;
+                    }
 
                     int shadowIndex = 0;
                     for (AOrionAIBot* SBot : ShadowBots) {
@@ -14642,7 +14886,12 @@ else if (bIsJungler) {
 
 
 
-        return SafeOrigGameEngineTick(origGameEngineTick, gameengine, deltatime, a3, currentTick, ShadowBots.size());
+        const double tickPreEndMs = QpcMs();
+        const int tickRet = SafeOrigGameEngineTick(origGameEngineTick, gameengine, deltatime, a3, currentTick, ShadowBots.size());
+        s_lastPreMs = tickPreEndMs - tickStartMs;
+        s_lastEngMs = QpcMs() - tickPreEndMs;
+        g_tickBeginMs = 0;
+        return tickRet;
     }
 
     void* origApproveLogin = nullptr;
