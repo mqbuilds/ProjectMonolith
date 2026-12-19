@@ -67,6 +67,9 @@ namespace ServerConfig {
     int   AutoStartDelaySec        = 15;
 
     int   StatsFeedPort            = 7790;   // UDP on 127.0.0.1 only; 0 = off
+    bool  BotOrdersEnabled         = true;   // bots follow their teammates' team messages
+    int   BotOrderSeconds          = 30;
+    int   BotOrdersPort            = 0;      // also take orders as JSON over UDP, 127.0.0.1 only; 0 = off
 
     inline SDK::EAIBotDifficulty ParseDifficulty(const std::string& s) {
         std::string lo; lo.reserve(s.size());
@@ -147,6 +150,9 @@ namespace ServerConfig {
         readBool  ("auto_fill_bots",                 AutoFillBots);
         readInt   ("auto_start_delay_sec",           AutoStartDelaySec,        0, 600);
         readInt   ("stats_feed_port",                StatsFeedPort,            0, 65535);
+        readBool  ("bot_orders_enabled",             BotOrdersEnabled);
+        readInt   ("bot_order_seconds",              BotOrderSeconds,          5, 300);
+        readInt   ("bot_orders_port",                BotOrdersPort,            0, 65535);
 
         std::cout << "[CONFIG] Loaded server.json:" << std::endl
                   << "[CONFIG]   enable_buff_patch              = " << (EnableBuffPatch ? "true" : "false") << std::endl
@@ -2022,6 +2028,172 @@ namespace StatsFeed {
     }
 }
 
+// Orders for bots. A player's team message ("Attack left", "Group up", ...) becomes an order
+// for the bots of that team, until it runs out or a newer message replaces it.
+// Everything here runs on the game thread.
+namespace BotOrders {
+    enum class Kind { None, Attack, Defend, Follow, Retreat, OrbPrime };
+
+    struct Order {
+        Kind kind = Kind::None;
+        int lane = -1;                  // 0..2 as in botPhysLane, -1 = no lane (Defend: the core)
+        APlayerState* issuer = nullptr; // only compared, never dereferenced: the player may have left
+        int id = 0;
+        ULONGLONG until = 0;
+    };
+
+    static const ULONGLONG RETREAT_MS = 12000;
+    static Order s_orders[2];           // by team: TeamRed = 0, TeamBlue = 1
+    static int s_lastId = 0;
+
+    static const char* KindName(Kind kind) {
+        static const char* names[] = { "none", "attack", "defend", "follow", "retreat", "orb prime" };
+        return names[static_cast<int>(kind)];
+    }
+
+    const Order* For(int team) {
+        if (team < 0 || team > 1) return nullptr;
+        Order& order = s_orders[team];
+        if (order.kind == Kind::None) return nullptr;
+        if (GetTickCount64() >= order.until) {
+            std::cout << "[ORDER] #" << order.id << " team=" << team << " ended" << std::endl;
+            order = Order();
+            return nullptr;
+        }
+        return &order;
+    }
+
+    // Left and right are seen from the team's own base, the bot code's lanes from the blue base.
+    static int PhysLane(int team, int lane) { return team == 1 ? lane : 2 - lane; }
+
+    static bool Translate(EAITeamCommEvent event, int team, Order& order) {
+        const int e = static_cast<int>(event);
+        switch (event) {
+        case EAITeamCommEvent::Attack_Left:
+        case EAITeamCommEvent::Attack_Middle:
+        case EAITeamCommEvent::Attack_Right:
+            order.kind = Kind::Attack;
+            order.lane = PhysLane(team, e - static_cast<int>(EAITeamCommEvent::Attack_Left));
+            return true;
+        case EAITeamCommEvent::Defend_Left:
+        case EAITeamCommEvent::Defend_Middle:
+        case EAITeamCommEvent::Defend_Right:
+            order.kind = Kind::Defend;
+            order.lane = PhysLane(team, e - static_cast<int>(EAITeamCommEvent::Defend_Left));
+            return true;
+        case EAITeamCommEvent::NeedHelp:
+        case EAITeamCommEvent::GroupUp:    order.kind = Kind::Follow;   return true;
+        case EAITeamCommEvent::Retreat:    order.kind = Kind::Retreat;  return true;
+        case EAITeamCommEvent::Attack_Orb: order.kind = Kind::OrbPrime; return true;
+        default: return false;
+        }
+    }
+
+    // For messages without an AI event that do mark a place on the minimap.
+    static bool Translate(EMinimapLocation place, int team, Order& order) {
+        switch (place) {
+        case EMinimapLocation::PushLeft:       return Translate(EAITeamCommEvent::Attack_Left, team, order);
+        case EMinimapLocation::PushMiddle:     return Translate(EAITeamCommEvent::Attack_Middle, team, order);
+        case EMinimapLocation::PushRight:      return Translate(EAITeamCommEvent::Attack_Right, team, order);
+        case EMinimapLocation::DefendLeft:     return Translate(EAITeamCommEvent::Defend_Left, team, order);
+        case EMinimapLocation::DefendMiddle:   return Translate(EAITeamCommEvent::Defend_Middle, team, order);
+        case EMinimapLocation::DefendRight:    return Translate(EAITeamCommEvent::Defend_Right, team, order);
+        case EMinimapLocation::DefendCore:     order.kind = Kind::Defend; order.lane = -1; return true;
+        case EMinimapLocation::AttackOrbPrime: return Translate(EAITeamCommEvent::Attack_Orb, team, order);
+        default: return false;
+        }
+    }
+
+    static void Give(int team, Order order, APlayerState* issuer) {
+        order.issuer = issuer;
+        order.id = ++s_lastId;
+        order.until = GetTickCount64() + (order.kind == Kind::Retreat
+            ? RETREAT_MS : static_cast<ULONGLONG>(ServerConfig::BotOrderSeconds) * 1000);
+        s_orders[team] = order;
+        std::cout << "[ORDER] #" << order.id << " team=" << team << " " << KindName(order.kind)
+                  << " lane=" << order.lane << std::endl;
+    }
+
+    // ServerBroadcastTeamComm, sent by a player's client.
+    void OnTeamComm(UObject* object, void* params) {
+        if (!ServerConfig::BotOrdersEnabled || !params || !IsValidUE4Object(object)) return;
+        auto* data = *reinterpret_cast<UPCTeamCommunicationsData**>(params);
+        auto* ps = reinterpret_cast<AOrionPlayerController_Game*>(object)->PlayerState;
+        if (!IsValidUE4Object(data) || !IsValidUE4Object(ps)) return;
+        const int team = static_cast<int>(reinterpret_cast<AOrionPlayerState_Game*>(ps)->GetTeamNum());
+        Order order;
+        const bool known = (team == 0 || team == 1)
+            && (Translate(data->AITeamCommEvent, team, order)
+                || (data->bPingMinimap && Translate(data->MapPingLocation, team, order)));
+        std::cout << "[ORDER] message " << reinterpret_cast<UObject*>(data)->GetName()
+                  << " event=" << static_cast<int>(data->AITeamCommEvent)
+                  << " ping=" << data->bPingMinimap << " place=" << static_cast<int>(data->MapPingLocation)
+                  << " team=" << team << (known ? "" : " -> not an order") << std::endl;
+        if (known) Give(team, order, ps);
+    }
+
+    // {"team": 0, "event": 20, "player": "<PlayerState name>"}: event is an EAITeamCommEvent,
+    // player is whom to follow.
+    static void OnPacket(const char* text, int size) {
+        Json::Value msg;
+        if (!Json::Reader().parse(text, text + size, msg, false) || !msg.isObject()) return;
+        if (!msg["team"].isInt() || !msg["event"].isInt()) return;
+        const int team = msg["team"].asInt(), event = msg["event"].asInt();
+        if (team < 0 || team > 1 || event < 0 || event >= static_cast<int>(EAITeamCommEvent::MAX)) return;
+        Order order;
+        if (!Translate(static_cast<EAITeamCommEvent>(event), team, order)) return;
+        APlayerState* issuer = nullptr;
+        auto* gs = Globals::GetGameState<AOrionGameState_MOBA>();
+        if (msg["player"].isString() && IsValidUE4Object(gs)) {
+            const std::string name = msg["player"].asString();
+            for (int i = 0; i < gs->PlayerArray.Count(); i++) {
+                APlayerState* ps = gs->PlayerArray[i];
+                if (IsValidUE4Object(ps) && reinterpret_cast<UObject*>(ps)->GetName() == name) issuer = ps;
+            }
+        }
+        Give(team, order, issuer);
+    }
+
+    void PollPort() {
+        static SOCKET s = INVALID_SOCKET;
+        static bool tried = false;
+        if (!ServerConfig::BotOrdersEnabled || ServerConfig::BotOrdersPort == 0) return;
+        if (!tried) {
+            tried = true;
+            WSADATA wsa;
+            if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<u_short>(ServerConfig::BotOrdersPort));
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            u_long nonBlocking = 1;
+            if (s != INVALID_SOCKET && (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0
+                                        || ioctlsocket(s, FIONBIO, &nonBlocking) != 0)) {
+                closesocket(s);
+                s = INVALID_SOCKET;
+            }
+            std::cout << "[ORDER] udp 127.0.0.1:" << ServerConfig::BotOrdersPort
+                      << (s != INVALID_SOCKET ? " open" : " FAILED to open") << std::endl;
+        }
+        if (s == INVALID_SOCKET) return;
+        char buffer[1024];
+        for (int i = 0; i < 16; i++) {
+            const int size = recv(s, buffer, sizeof(buffer), 0);
+            if (size <= 0) break;
+            OnPacket(buffer, size);
+        }
+    }
+
+    // Distance on the ground from p to the line between a and b, squared.
+    float DistToSegmentSq(const FVector& p, const FVector& a, const FVector& b) {
+        const float dx = b.X - a.X, dy = b.Y - a.Y, lenSq = dx * dx + dy * dy;
+        float t = lenSq > 1.0f ? ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / lenSq : 0.0f;
+        t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+        const float ex = p.X - (a.X + t * dx), ey = p.Y - (a.Y + t * dy);
+        return ex * ex + ey * ey;
+    }
+}
+
 namespace Hooking {
     bool procingCurrentFuncPtrs = false;
 
@@ -2623,6 +2795,10 @@ namespace Hooking {
         }
         if (funcName.find("ServerSetSelectedDeckItem") != std::string::npos) {
             return nullptr;
+        }
+
+        if (funcName.find("ServerBroadcastTeamComm") != std::string::npos) {
+            BotOrders::OnTeamComm(object, params);
         }
 
         if (funcName.find("ServerEquipCard") != std::string::npos) {
@@ -5913,6 +6089,8 @@ namespace Hooking {
                 }
 
 
+                BotOrders::PollPort();
+
                 for (AOrionAIBot* bot : AllBots) {
                     if (bot->GetFullName().find("Default__") != std::string::npos) continue;
 
@@ -6296,6 +6474,20 @@ namespace Hooking {
                     int roleSlot = 0;
                     if (GBotRoles.find(bot) != GBotRoles.end()) roleSlot = GBotRoles[bot];
                     bool bIsJungler = (roleSlot == 4);
+
+                    // Order from a teammate. Healing and recalling come first.
+                    const BotOrders::Order* order = (LastMacroAction[bot] == "Recall" || BotNeedsHeal[bot])
+                        ? nullptr : BotOrders::For((int)botTeam);
+                    if (order && order->issuer && order->issuer == botChar->PlayerState) order = nullptr;
+                    if (!order && LastMacroTargetName[bot].compare(0, 6, "order:") == 0) {
+                        LastMacroAction[bot] = "";
+                        LastMacroTargetName[bot] = "";
+                        if (UBotObjective* doneObj = *reinterpret_cast<UBotObjective**>(reinterpret_cast<uintptr_t>(bot) + 0x0748)) {
+                            *reinterpret_cast<UObject**>(reinterpret_cast<uintptr_t>(doneObj) + 0x50) = nullptr;
+                            *reinterpret_cast<AActor**>(reinterpret_cast<uintptr_t>(doneObj) + 0x00A0) = nullptr;
+                            *reinterpret_cast<AActor**>(reinterpret_cast<uintptr_t>(doneObj) + 0x0130) = nullptr;
+                        }
+                    }
                     bool p2FinHeavyOut = false;
                     if (ENABLE_P2_FINISH_OUTNUM && bIsMeleeChar) {
                         int p2FrH = 0, p2EnH = 0;
@@ -6435,6 +6627,16 @@ namespace Hooking {
                             }
                         }
                     }
+                    if (order && order->kind == BotOrders::Kind::OrbPrime) {
+                        const bool bBossOnCooldown = (BossDeathCooldown.count(bot) && matchTimeB < BossDeathCooldown[bot]);
+                        if (orbPrime && orbPrime->GetHealth() > 0.0f && !bBossOnCooldown) {
+                            activeBossTarget = orbPrime;
+                            bDoingBoss = true;
+                        }
+                        else order = nullptr;
+                    }
+                    else if (order) bDoingBoss = false;
+
                     bool bLateGame = (matchTimeB > 1500.0f) || (deadInhibitorsBlue > 0 || deadInhibitorsRed > 0);
                     UObject* myPlaybook = nullptr;
                     if (CommanderObj) {
@@ -6546,6 +6748,8 @@ namespace Hooking {
                     int botPhysLane = 1;
                     if (roleSlot == 0) botPhysLane = 0;
                     else if (roleSlot == 2 || roleSlot == 3) botPhysLane = 2;
+                    if (order && order->lane >= 0) botPhysLane = order->lane;
+                    const bool bOrderAttack = order && order->kind == BotOrders::Kind::Attack;
                     bool bV44Threatened = false;
                     bool bHeavilyOutnumbered = false;
 
@@ -6731,6 +6935,7 @@ namespace Hooking {
                             int deadEnemyInhibs = bIsBlueTeam ? deadInhibitorsRed : deadInhibitorsBlue;
                             int deadEnemies = bIsBlueTeam ? deadRed : deadBlue;
 
+                            if (bOrderAttack && !bIsCore && towerPhysLane != botPhysLane) continue;
                             if (!bLateGame && !bDoingBoss && bIsCore && deadEnemyInhibs == 0) continue;
                             if (!bIsJungler && !bLateGame && !bDoingBoss && !bIsCore && !bIsMyLaneTower) continue;
 
@@ -6749,7 +6954,7 @@ namespace Hooking {
                             else if (bIsInhibitor || tName.find("tier3") != std::string::npos) attackTier = 3;
                             else if (bIsCore) attackTier = 4;
 
-                            if (bLateGame && attackTier == 3) {
+                            if (bLateGame && attackTier == 3 && !bOrderAttack) {
                                 attackTier = 0;
                             }
 
@@ -6768,7 +6973,7 @@ namespace Hooking {
 
                             if (bIsJungler) {
                                 bool bIsCriticalTower = (bIsInhibitor || bIsCore);
-                                if (!bLateGame && !bIsCriticalTower) continue;
+                                if (!bLateGame && !bIsCriticalTower && !order) continue;
                             }
 
                             bool bIsBlueTower = (t->TeamNum == EOrionTeam::TeamBlue);
@@ -6867,6 +7072,82 @@ namespace Hooking {
                         }
                     }
                     CachedFrontTower[bot] = frontFriendlyTowers[botPhysLane];
+
+                    // Where the order sends this bot. An attack on the core overrules any order.
+                    static std::map<AOrionAIBot*, int> OrderArrivedId;   // order this bot has reached its place for
+                    AActor* orderGoal = nullptr;
+                    bool bOrderTravel = false;
+                    bool bOrderDefend = false;
+                    if (order && threatenedFriendlyTower && bestThreatenedTowerTier >= 4) order = nullptr;
+                    if (order && order->kind != BotOrders::Kind::OrbPrime) {
+                        const bool bArrived = OrderArrivedId.count(bot) && OrderArrivedId[bot] == order->id;
+                        float goalDistSq = 0.0f, nearSq = 0.0f, farSq = 0.0f;   // arrived within near, lost again beyond far
+                        const auto distSqTo = [&](AActor* a) {
+                            const FVector l = a->K2_GetActorLocation();
+                            return (l.X - botLoc.X) * (l.X - botLoc.X) + (l.Y - botLoc.Y) * (l.Y - botLoc.Y);
+                        };
+                        AOrionDamageableObjective_Base* post = nullptr;
+                        int postTier = 4;
+
+                        if (order->kind == BotOrders::Kind::Defend) {
+                            if (order->lane >= 0 && frontFriendlyTowers[order->lane]) {
+                                post = frontFriendlyTowers[order->lane];
+                                postTier = frontFriendlyTiers[order->lane];
+                            }
+                            else post = friendlyCore;
+                            nearSq = 9000000.0f; farSq = 25000000.0f;
+                        }
+                        else if (order->kind == BotOrders::Kind::Retreat) {
+                            post = closestFriendlyTower ? closestFriendlyTower : friendlyCore;
+                            postTier = (post == friendlyCore) ? 4 : 1;
+                            nearSq = 2250000.0f; farSq = 4000000.0f;
+                        }
+                        else if (order->kind == BotOrders::Kind::Attack) {
+                            orderGoal = frontFriendlyTowers[order->lane] ? frontFriendlyTowers[order->lane] : friendlyCore;
+                            if (orderGoal && bestEnemyTower) {
+                                goalDistSq = BotOrders::DistToSegmentSq(botLoc, orderGoal->K2_GetActorLocation(),
+                                    bestEnemyTower->K2_GetActorLocation());
+                            }
+                            nearSq = 12250000.0f; farSq = 30250000.0f;
+                        }
+                        else if (order->kind == BotOrders::Kind::Follow) {
+                            for (const CachedChar& cc : LiveChars) {
+                                if (cc.bIsHero && order->issuer && cc.ptr->PlayerState == order->issuer) { orderGoal = cc.ptr; break; }
+                            }
+                            if (orderGoal) goalDistSq = distSqTo(orderGoal);
+                            nearSq = 4000000.0f; farSq = 9000000.0f;
+                        }
+
+                        if (post) {
+                            orderGoal = post;
+                            goalDistSq = distSqTo(post);
+                            bOrderDefend = true;
+                            if (threatenedFriendlyTower != post) { gThreatTowerHeroThreat = false; gThreatTowerNetThreat = 0; }
+                            threatenedFriendlyTower = post;
+                            bestThreatenedTowerTier = postTier;
+                            closestThreatenedTowerDistSq = goalDistSq;
+                            gThreatTowerIsMyLane = true;
+                        }
+                        else if (orderGoal) {
+                            threatenedFriendlyTower = nullptr;
+                            bestThreatenedTowerTier = -1;
+                            closestThreatenedTowerDistSq = 9999999999.0f;
+                            gThreatTowerHeroThreat = false;
+                            gThreatTowerNetThreat = 0;
+                            gThreatTowerIsMyLane = false;
+                        }
+
+                        if (!orderGoal) order = nullptr;   // for example: the player to follow is dead
+                        else {
+                            bOrderTravel = goalDistSq > (bArrived ? farSq : nearSq);
+                            if (bOrderTravel) OrderArrivedId.erase(bot);
+                            else if (!bArrived) {
+                                OrderArrivedId[bot] = order->id;
+                                std::cout << "[ORDER] #" << order->id << " arrived role=" << roleSlot
+                                          << " distM=" << (int)(sqrtf(goalDistSq) / 100.0f) << std::endl;
+                            }
+                        }
+                    }
                     if (threatenedFriendlyTower && bestThreatenedTowerTier >= 3) {
                         auto itCdLs = g_collapseThreatLastSeen.find(threatenedFriendlyTower);
                         if (itCdLs == g_collapseThreatLastSeen.end() || (matchTimeB - itCdLs->second) > 3.0f) {
@@ -7480,7 +7761,8 @@ namespace Hooking {
                             && (bestThreatenedTowerTier >= 3 || !bIsJungler)
                             && (bestThreatenedTowerTier >= 3 || (bestThreatenedTowerTier == 2 && !bLateGame))
                             && (LastMacroAction[bot] != "Recall" || bNeedsTacticalRecall)
-                            && LastMacroAction[bot] != "Boss") {
+                            && LastMacroAction[bot] != "Boss"
+                            && !bOrderDefend) {
                         float frEnemyTwrDistSq = 9.9e18f;
                         if (bestEnemyTower) {
                             FVector eTL = bestEnemyTower->K2_GetActorLocation();
@@ -8702,6 +8984,63 @@ else {
 
                         }
 
+                        else if (orderGoal && order
+                            && (order->kind == BotOrders::Kind::Follow
+                                || (bOrderTravel && (order->kind == BotOrders::Kind::Retreat
+                                    || !bestEnemyHero || closestEnemyHeroDistSq >= 1440000.0f)))) {
+                            // On the way: walk past minions and camps, but fight an enemy hero closer than 12 m
+                            // (unless the order is to retreat). Follow also comes here after arriving.
+                            const bool bHeroClose = bestEnemyHero && closestEnemyHeroDistSq < 1440000.0f
+                                && order->kind != BotOrders::Kind::Retreat;
+                            const bool bWalk = bOrderTravel && !bHeroClose;
+                            // "Rotate" switches the threat check off, which is only right while walking.
+                            const std::string orderAction = bWalk ? "Rotate" : "Follow";
+                            const std::string orderTarget = "order:" + orderGoal->GetFullName();
+                            if (LastMacroAction[bot] != orderAction || LastMacroTargetName[bot] != orderTarget) {
+                                UBotObjective* existingObj = *reinterpret_cast<UBotObjective**>(
+                                    reinterpret_cast<uintptr_t>(bot) + 0x0748);
+                                if (!existingObj || !WLClass || !existingObj->IsA(WLClass)) {
+                                    if (WLClass && StaticConstructObject) {
+                                        uint32_t* fl = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(WLClass) + 0xB4);
+                                        uint32_t sv = *fl; *fl &= ~0x01u;
+                                        UObject* nObj = StaticConstructObject(WLClass, CommanderObj, FName(), 0, 0, nullptr, false, nullptr, false);
+                                        *fl = sv;
+                                        if (nObj) {
+                                            existingObj = reinterpret_cast<UBotObjective*>(nObj);
+                                            *reinterpret_cast<UBotObjective**>(reinterpret_cast<uintptr_t>(bot) + 0x0748) = existingObj;
+                                            *reinterpret_cast<UObject**>(reinterpret_cast<uintptr_t>(existingObj) + 0x0128) = CommanderObj;
+                                        }
+                                    }
+                                }
+                                if (existingObj) {
+                                    if (BT_GoToObjective) *reinterpret_cast<UObject**>(reinterpret_cast<uintptr_t>(existingObj) + 0x50) = BT_GoToObjective;
+                                    *reinterpret_cast<AActor**>(reinterpret_cast<uintptr_t>(existingObj) + 0x00A0) = orderGoal;
+                                    *reinterpret_cast<AActor**>(reinterpret_cast<uintptr_t>(existingObj) + 0x0130) = nullptr;
+                                }
+                                RotationTargetEnemy.erase(bot);
+                                RotationStartTime.erase(bot);
+                                LastGankTargetPtr[bot] = nullptr;
+                                LastMacroAction[bot] = orderAction;
+                                LastMacroTargetName[bot] = orderTarget;
+                            }
+                            if (bWalk) {
+                                bot->K2_SetIgnoreEnemies(true);   // lifted below, once bIsRotatingToObjective is off again
+                                bIsRotatingToObjective = true;
+                                moveTarget = orderGoal;
+                                accRadius = 800.0f;
+                                BotIdleTicks[bot] = 10;
+                            }
+                            else if (bHasRealEnemy) {
+                                bIsActivelyFighting = true;
+                                moveTarget = nullptr;
+                            }
+                            else {
+                                moveTarget = orderGoal;
+                                accRadius = 600.0f;
+                                BotIdleTicks[bot] = 10;
+                            }
+                        }
+
 else if (bIsJungler) {
 
                             float jglWhyCampPct  = -1.0f;
@@ -8712,6 +9051,7 @@ else if (bIsJungler) {
            && LastGankTargetPtr.count(bot) && LastGankTargetPtr[bot])
        {
            bool bGankWillBeInterrupted = bDoingBoss
+               || order
                || (threatenedFriendlyTower != nullptr)
                || ((bLateGame || bestEnemyTowerTier == 0) && bestEnemyTower);
            if (bGankWillBeInterrupted) {
@@ -8748,6 +9088,8 @@ else if (bIsJungler) {
                             }
 
 
+
+                            if (bOrderDefend) bShouldDefend = true;
 
                             bool bEnemyUnderTower = false;
 
@@ -8801,6 +9143,7 @@ else if (bIsJungler) {
                             bool bIsGankable = (matchTimeB > 90.0f) && (bAlreadyGanking ||
                                 (bestGankTarget && highestGankScore > requiredGankScore && !bEnemyUnderTower &&
                                     (bCanInterruptCamp || !bCampCommitment)));
+                            if (order) bIsGankable = false;
                             if (q1dNow && bIsGankable) g_q1dGankTgt[bot] = bestGankTarget;
 
 
@@ -9080,7 +9423,7 @@ else if (bIsJungler) {
 
 
                             }
-                            else if ((bLateGame || bestEnemyTowerTier == 0) && bestEnemyTower) {
+                            else if ((bLateGame || bestEnemyTowerTier == 0 || (order && bOrderAttack)) && bestEnemyTower) {
 
                                 std::string targetName = bestEnemyTower->GetFullName();
 
@@ -9517,6 +9860,7 @@ else if (bIsJungler) {
                                     }
                                 }
                             }
+                            if (bOrderDefend) bShouldDefend = true;
                             int         rF3Want = 0;
                             AActor*     rF3Tgt  = nullptr;
                             float       rF3AccR = RWH_ACCR;
@@ -10071,7 +10415,7 @@ else if (bIsJungler) {
                             };
 
 
-                            if (!bShouldDefend && bestJungleCreep && !bLateGame && bestEnemyTowerTier > 0
+                            if (!bShouldDefend && !order && bestJungleCreep && !bLateGame && bestEnemyTowerTier > 0
                                 && !bHasRealEnemy && (BotIdleTicks[bot] >= 2 || LastMacroAction[bot] == "")) {
                                 FVector creepLoc = bestJungleCreep->K2_GetActorLocation();
                                 float realDistSq = (creepLoc.X - botLoc.X) * (creepLoc.X - botLoc.X) + (creepLoc.Y - botLoc.Y) * (creepLoc.Y - botLoc.Y) + (creepLoc.Z - botLoc.Z) * (creepLoc.Z - botLoc.Z);
@@ -10700,7 +11044,7 @@ else if (bIsJungler) {
                                     }
                                 }
                             }
-                            else if (!bShouldDefend && !bLateGame
+                            else if (!bShouldDefend && !bLateGame && !order
                                 && roleSlot != 2
                                 && !bV44Threatened
                                 && (BotIdleTicks[bot] >= 1 || LastMacroAction[bot] == "Rotate" || LastMacroAction[bot] == "")
