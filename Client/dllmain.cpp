@@ -7,6 +7,7 @@
 #include <format>
 #include <fstream>
 #include <unordered_map>
+#include <atomic>
 
 #include "MinHook/include/MinHook.h"
 #include "json/json.h"
@@ -182,9 +183,15 @@ namespace Hooking {
     bool procingCurrentFuncPtrs = false;
 
     std::vector<void*> FuncPtrsToProcInGameThread = std::vector<void*>();
+    // SRWLOCK (not std::mutex): the game ships an old MSVCP140.dll that crashes on newer-toolset std::mutex.
+    SRWLOCK g_procQueueLock = SRWLOCK_INIT;
+    std::atomic<bool> g_procQueueNonEmpty{ false };
 
     void ProcInGameThread(void* ptr) {
+        AcquireSRWLockExclusive(&g_procQueueLock);
         FuncPtrsToProcInGameThread.push_back(ptr);
+        g_procQueueNonEmpty.store(true, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_procQueueLock);
     }
 
     static void SafeCallProcTask(void* fp) {
@@ -276,21 +283,53 @@ namespace Hooking {
 
     void* ProcessEventHook(UObject* object, UFunction* function, void* params) {
 
-        if (!procingCurrentFuncPtrs && FuncPtrsToProcInGameThread.size() > 0) {
+        if (!procingCurrentFuncPtrs && g_procQueueNonEmpty.load(std::memory_order_acquire)) {
             procingCurrentFuncPtrs = true;
-            while (FuncPtrsToProcInGameThread.size() > 0) {
-                void* funcPtr = FuncPtrsToProcInGameThread.back();
-                SafeCallProcTask(funcPtr);
+            for (;;) {
+                void* funcPtr = nullptr;
+                AcquireSRWLockExclusive(&g_procQueueLock);
+                if (FuncPtrsToProcInGameThread.empty()) {
+                    g_procQueueNonEmpty.store(false, std::memory_order_release);
+                    ReleaseSRWLockExclusive(&g_procQueueLock);
+                    break;
+                }
+                funcPtr = FuncPtrsToProcInGameThread.back();
                 FuncPtrsToProcInGameThread.pop_back();
+                ReleaseSRWLockExclusive(&g_procQueueLock);
+                SafeCallProcTask(funcPtr);
             }
             procingCurrentFuncPtrs = false;
         }
 
-        static std::unordered_map<UFunction*, std::string> s_funcNameCache;
-        auto funcNameIt = s_funcNameCache.find(function);
-        if (funcNameIt == s_funcNameCache.end())
-            funcNameIt = s_funcNameCache.emplace(function, function->GetFullName()).first;
-        const std::string& funcName = funcNameIt->second;
+        // Classify each UFunction by name once; afterwards only a pointer-keyed lookup per call.
+        enum : uint32_t {
+            FN_CARDSHOP_OPENED = 1, FN_DECK_SELECT = 2, FN_RETURN_MENU = 4,
+            FN_SSRT_SEND = 8, FN_SSRT_EVENT = 16, FN_AUDIO_TRACE = 32
+        };
+        static std::unordered_map<UFunction*, uint32_t> s_funcFlagCache;
+        uint32_t fnFlags;
+        {
+            auto it = s_funcFlagCache.find(function);
+            if (it == s_funcFlagCache.end()) {
+                const std::string n = function->GetFullName();
+                uint32_t f = 0;
+                if (n.find("OnCardShopOpened") != std::string::npos) f |= FN_CARDSHOP_OPENED;
+                if (n.find("DeckSelectionScreen") != std::string::npos &&
+                    (n.find("Construct") != std::string::npos || n.find("Show") != std::string::npos)) f |= FN_DECK_SELECT;
+                if (n.find("ReturnToMainMenu") != std::string::npos) f |= FN_RETURN_MENU;
+                if (n.find("ServerSetReplicatedTargetData") != std::string::npos &&
+                    n.find("Cancelled") == std::string::npos) f |= FN_SSRT_SEND;
+                if (n.find("ServerSetReplicatedEvent") != std::string::npos
+                    || (n.find("Server") != std::string::npos
+                        && (n.find("Confirm") != std::string::npos || n.find("GenericRep") != std::string::npos)))
+                    f |= FN_SSRT_EVENT;
+                static const char* const kAudioKeys[] = { "Volume", "Audio", "SoundClass", "SoundMix", "ApplySettings",
+                    "SaveSettings", "SaveConfig", "GameUserSettings", "ClientSettings", "UserSettings", "Mixer" };
+                for (const char* k : kAudioKeys) if (n.find(k) != std::string::npos) { f |= FN_AUDIO_TRACE; break; }
+                it = s_funcFlagCache.emplace(function, f).first;
+            }
+            fnFlags = it->second;
+        }
 
         if (ENABLE_REVULT_SHADE_FIX) {
             static ULONGLONG s_fxLastMs = 0;
@@ -302,7 +341,27 @@ namespace Hooking {
         }
 
   
-        if (funcName.find("OnCardShopOpened") != std::string::npos) {
+        if (fnFlags & FN_AUDIO_TRACE) {
+            // Diagnostic: record settings/audio calls so the "Apply doesn't save" bug can be traced. Rate-limited per function.
+            static std::unordered_map<UFunction*, std::pair<ULONGLONG, int>> s_audioSeen;
+            auto& seen = s_audioSeen[function];
+            const ULONGLONG nowA = GetTickCount64();
+            if (seen.second < 3 || nowA - seen.first > 5000) {
+                seen.first = nowA; seen.second++;
+                char p[MAX_PATH] = {0};
+                HMODULE hSelf = nullptr;
+                GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCSTR>(&ClientIsLive), &hSelf);
+                if (hSelf && GetModuleFileNameA(hSelf, p, MAX_PATH)) {
+                    char* slash = strrchr(p, '\\');
+                    if (slash) strcpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - p), "client_audio_trace.txt");
+                    std::ofstream f(p, std::ios::app);
+                    if (f.is_open()) f << GetTickCount64() << " " << function->GetFullName() << " obj=" << object->GetFullName() << "\n";
+                }
+            }
+        }
+
+        if (fnFlags & FN_CARDSHOP_OPENED) {
             std::cout << "[DEBUG] OnCardShopOpened abgefangen!" << std::endl;
             if (params != nullptr) {
                 *(bool*)params = true;
@@ -311,8 +370,7 @@ namespace Hooking {
         }
 
 
-        if (funcName.find("DeckSelectionScreen") != std::string::npos &&
-            (funcName.find("Construct") != std::string::npos || funcName.find("Show") != std::string::npos)) {
+        if (fnFlags & FN_DECK_SELECT) {
             std::cout << "[DEBUG] Blockiere DeckSelectionScreen, um Crash zu verhindern!" << std::endl;
             return nullptr;
         }
@@ -366,16 +424,14 @@ namespace Hooking {
             }
         }
 
-        if (funcName.find("ReturnToMainMenu") != std::string::npos) {
+        if (fnFlags & FN_RETURN_MENU) {
             for (int i = 0; i < 20; i++) {
                 std::cout << "STUBBED RETURN TO MAIN MENU" << std::endl;
             }
             return nullptr;
         }
 
-        if (g_clientSsrtLog && params && !IsBadReadPtr(params, 0x40)
-            && funcName.find("ServerSetReplicatedTargetData") != std::string::npos
-            && funcName.find("Cancelled") == std::string::npos) {
+        if (g_clientSsrtLog && params && (fnFlags & FN_SSRT_SEND) && !IsBadReadPtr(params, 0x40)) {
             int32_t h     = *reinterpret_cast<int32_t*>(params);
             int16_t pkCur = *reinterpret_cast<int16_t*>(reinterpret_cast<uint8_t*>(params) + 0x08);
             int16_t pkBase= *reinterpret_cast<int16_t*>(reinterpret_cast<uint8_t*>(params) + 0x0A);
@@ -386,10 +442,8 @@ namespace Hooking {
             ClientSsrtLog(ss.str());
         }
 
-        if (g_clientSsrtLog
-            && (funcName.find("ServerSetReplicatedEvent") != std::string::npos
-                || (funcName.find("Server") != std::string::npos
-                    && (funcName.find("Confirm") != std::string::npos || funcName.find("GenericRep") != std::string::npos)))) {
+        if (g_clientSsrtLog && (fnFlags & FN_SSRT_EVENT)) {
+            const std::string funcName = function->GetFullName();
             std::ostringstream ss;
             ss << "[F5-CLIENT-EVENT] SEND " << funcName << " obj=" << object->GetName();
             if (params && !IsBadReadPtr(params, 0x18)) {

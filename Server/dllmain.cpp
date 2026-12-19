@@ -1933,18 +1933,65 @@ namespace Hooking {
 
     static std::vector<class AOrionAIBot*> ShadowBots;
 
-    void* ProcessEventHook(UObject* object, UFunction* function, void* params) {
-
-        static UFunction* onAllMontagesEndedFunc = nullptr;
-        static UFunction* onFinishedDyingFunc = nullptr;
-
-        if (!onAllMontagesEndedFunc)
-            onAllMontagesEndedFunc = UObject::FindObject<UFunction>(
+    // Hook targets are resolved lazily, but at most once per second while any is still missing.
+    // (A FindObject/FindClass scan on every ProcessEvent call is very expensive.)
+    static UFunction* onAllMontagesEndedFunc = nullptr;
+    static UFunction* onFinishedDyingFunc = nullptr;
+    static UFunction* internalServerTryActiveAbilityFunction = nullptr;
+    static UFunction* internalServerTryActiveAbilityFunctionWithEventData = nullptr;
+    static UFunction* serverSetReplicatedTargetDataFunction = nullptr;
+    static UFunction* serverSetInputPressedFunc = nullptr;
+    static UFunction* serverSetInputReleasedFunc = nullptr;
+    static UFunction* serverSetReplicatedEventFunc = nullptr;
+    static UClass* waitTargetDataClass = nullptr;
+    static UClass* waitInputPressClass = nullptr;
+    static UClass* waitInputReleaseClass = nullptr;
+    static UFunction* factoryWaitInputPress = nullptr;
+    static UFunction* factoryWaitInputRelease = nullptr;
+    static UFunction* factoryWaitTargetData = nullptr;
+    static UFunction* factoryWaitInputPressWithState = nullptr;
+    static void ResolveHookTargets() {
+        static ULONGLONG s_lastMs = 0;
+        static bool s_all = false;
+        if (s_all) return;
+        const ULONGLONG now = GetTickCount64();
+        if (s_lastMs && now - s_lastMs < 1000) return;
+        s_lastMs = now;
+        if (!onAllMontagesEndedFunc) onAllMontagesEndedFunc = UObject::FindObject<UFunction>(
                 "Function OrionGame.OrionChar.OnAllMontageInstancesEnded");
-
-        if (!onFinishedDyingFunc)
-            onFinishedDyingFunc = UObject::FindObject<UFunction>(
+        if (!onFinishedDyingFunc) onFinishedDyingFunc = UObject::FindObject<UFunction>(
                 "Function OrionGame.OrionChar.OnFinishedDying");
+        if (!internalServerTryActiveAbilityFunction) internalServerTryActiveAbilityFunction = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerTryActivateAbility");
+        if (!internalServerTryActiveAbilityFunctionWithEventData) internalServerTryActiveAbilityFunctionWithEventData = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerTryActivateAbilityWithEventData");
+        if (!serverSetReplicatedTargetDataFunction) serverSetReplicatedTargetDataFunction = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerSetReplicatedTargetData");
+        if (!serverSetInputPressedFunc) serverSetInputPressedFunc = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerSetInputPressed");
+        if (!serverSetInputReleasedFunc) serverSetInputReleasedFunc = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerSetInputReleased");
+        if (!serverSetReplicatedEventFunc) serverSetReplicatedEventFunc = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerSetReplicatedEvent");
+        if (!waitTargetDataClass) waitTargetDataClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitTargetData");
+        if (!waitInputPressClass) waitInputPressClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitInputPress");
+        if (!waitInputReleaseClass) waitInputReleaseClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitInputRelease");
+        if (!factoryWaitInputPress) factoryWaitInputPress = UObject::FindObject<UFunction>(
+                    "Function GameplayAbilities.AbilityTask_WaitInputPress.WaitInputPress");
+        if (!factoryWaitInputRelease) factoryWaitInputRelease = UObject::FindObject<UFunction>(
+                    "Function GameplayAbilities.AbilityTask_WaitInputRelease.WaitInputRelease");
+        if (!factoryWaitTargetData) factoryWaitTargetData = UObject::FindObject<UFunction>(
+                    "Function GameplayAbilities.AbilityTask_WaitTargetData.WaitTargetData");
+        if (!factoryWaitInputPressWithState) factoryWaitInputPressWithState = UObject::FindObject<UFunction>(
+                    "Function OrionGame.OrionAbilityTask_WaitInputPress_WithState.WaitInputPress_WithState");
+        s_all = onAllMontagesEndedFunc && onFinishedDyingFunc && internalServerTryActiveAbilityFunction && internalServerTryActiveAbilityFunctionWithEventData && serverSetReplicatedTargetDataFunction && serverSetInputPressedFunc && serverSetInputReleasedFunc && serverSetReplicatedEventFunc && waitTargetDataClass && waitInputPressClass && waitInputReleaseClass && factoryWaitInputPress && factoryWaitInputRelease && factoryWaitTargetData && factoryWaitInputPressWithState;
+    }
+
+    void* ProcessEventHook(UObject* object, UFunction* function, void* params) {
+        ResolveHookTargets();
+
+
+
 
         if (function == onAllMontagesEndedFunc) {
             if (object->IsA(AOrionCharHero::StaticClass()) &&
@@ -1983,66 +2030,17 @@ namespace Hooking {
         }
 
 
-        static UFunction* internalServerTryActiveAbilityFunction = nullptr;
-        static UFunction* internalServerTryActiveAbilityFunctionWithEventData = nullptr;
-        static UFunction* serverSetReplicatedTargetDataFunction = nullptr;
-        static UFunction* serverSetInputPressedFunc = nullptr;
-        static UFunction* serverSetInputReleasedFunc = nullptr;
-        static UFunction* serverSetReplicatedEventFunc = nullptr;
 
-        static UClass* waitTargetDataClass = nullptr;
-        static UClass* waitInputPressClass = nullptr;
-        static UClass* waitInputReleaseClass = nullptr;
 
-        if (!internalServerTryActiveAbilityFunction)
-            internalServerTryActiveAbilityFunction = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerTryActivateAbility");
 
-        if (!internalServerTryActiveAbilityFunctionWithEventData)
-            internalServerTryActiveAbilityFunctionWithEventData = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerTryActivateAbilityWithEventData");
 
-        if (!serverSetReplicatedTargetDataFunction)
-            serverSetReplicatedTargetDataFunction = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerSetReplicatedTargetData");
 
-        if (!serverSetInputPressedFunc)
-            serverSetInputPressedFunc = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerSetInputPressed");
 
-        if (!serverSetInputReleasedFunc)
-            serverSetInputReleasedFunc = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerSetInputReleased");
 
-        if (!serverSetReplicatedEventFunc)
-            serverSetReplicatedEventFunc = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerSetReplicatedEvent");
 
-        if (!waitTargetDataClass)
-            waitTargetDataClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitTargetData");
-        if (!waitInputPressClass)
-            waitInputPressClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitInputPress");
-        if (!waitInputReleaseClass)
-            waitInputReleaseClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitInputRelease");
 
         {
-            static UFunction* factoryWaitInputPress = nullptr;
-            static UFunction* factoryWaitInputRelease = nullptr;
-            static UFunction* factoryWaitTargetData = nullptr;
-            static UFunction* factoryWaitInputPressWithState = nullptr;
 
-            if (!factoryWaitInputPress)
-                factoryWaitInputPress = UObject::FindObject<UFunction>(
-                    "Function GameplayAbilities.AbilityTask_WaitInputPress.WaitInputPress");
-            if (!factoryWaitInputRelease)
-                factoryWaitInputRelease = UObject::FindObject<UFunction>(
-                    "Function GameplayAbilities.AbilityTask_WaitInputRelease.WaitInputRelease");
-            if (!factoryWaitTargetData)
-                factoryWaitTargetData = UObject::FindObject<UFunction>(
-                    "Function GameplayAbilities.AbilityTask_WaitTargetData.WaitTargetData");
-            if (!factoryWaitInputPressWithState)
-                factoryWaitInputPressWithState = UObject::FindObject<UFunction>(
-                    "Function OrionGame.OrionAbilityTask_WaitInputPress_WithState.WaitInputPress_WithState");
 
             if (function == factoryWaitInputPress) {
                 void* ret = reinterpret_cast<void* (__thiscall*)(UObject*, UFunction*, void*)>(origProcessEvent)(object, function, params);
