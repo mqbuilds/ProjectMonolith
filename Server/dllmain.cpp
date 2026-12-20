@@ -3894,7 +3894,7 @@ namespace Hooking {
                         Gem->CurrentItemState = EOrionGameplayItemState::Available;
 
                         void** PtrArray = reinterpret_cast<void**>(Gem);
-                        for (int offset = 1; offset < 80; offset++) {
+                        for (int offset = 1; offset < static_cast<int>(sizeof(UOrionGameplayGem) / sizeof(void*)); offset++) {
                             if (OldData.Deck && PtrArray[offset] == OldData.Deck) PtrArray[offset] = Target;
                             if (OldData.PS && PtrArray[offset] == OldData.PS) PtrArray[offset] = TargetOwner;
                             if (OldData.Pawn && HumanPawn && PtrArray[offset] == OldData.Pawn) PtrArray[offset] = HumanPawn;
