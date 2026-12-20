@@ -1911,13 +1911,66 @@ namespace StatsProbe {
     }
 }
 
-// Read-only live stats feed for a local dashboard. Sends JSON datagrams to 127.0.0.1:stats_feed_port.
+// Stops the whole match. The engine holds its world while Pauser is set, and replicates it, so every client stops too.
+namespace Pause {
+    static bool s_active = false;
+    static ULONGLONG s_since = 0, s_total = 0;
+
+    // Milliseconds without the time spent in a pause.
+    static ULONGLONG Now() { return (s_active ? s_since : GetTickCount64()) - s_total; }
+
+    static AWorldSettings* World() {
+        UWorld* world = Globals::GetGWorld();
+        if (!IsValidUE4Object(world) || !IsValidUE4Object(world->PersistentLevel)) return nullptr;
+        AWorldSettings* settings = world->PersistentLevel->WorldSettings;
+        return IsValidUE4Object(settings) ? settings : nullptr;
+    }
+
+    // The engine only looks at whether there is one. A player if possible, otherwise a bot.
+    static APlayerState* Someone() {
+        auto* gs = Globals::GetGameState<AOrionGameState_MOBA>();
+        if (!IsValidUE4Object(gs)) return nullptr;
+        APlayerState* found = nullptr;
+        for (int i = 0; i < gs->PlayerArray.Count(); i++) {
+            APlayerState* ps = gs->PlayerArray[i];
+            if (!IsValidUE4Object(ps)) continue;
+            if (!ps->bIsABot) return ps;
+            if (!found) found = ps;
+        }
+        return found;
+    }
+
+    void Set(bool active) {
+        AWorldSettings* world = World();
+        APlayerState* pauser = active ? Someone() : nullptr;
+        if (active == s_active || (active && (!world || !pauser))) return;
+        if (world) world->Pauser = pauser;
+        if (active) s_since = GetTickCount64();
+        else s_total += GetTickCount64() - s_since;
+        s_active = active;
+        std::cout << "[PAUSE] " << (active ? "paused" : "resumed") << std::endl;
+    }
+
+    // Once per frame. Keeps the pause when the player who holds it leaves.
+    bool Active() {
+        if (!s_active) return false;
+        AWorldSettings* world = World();
+        if (world && !IsValidUE4Object(world->Pauser)) world->Pauser = Someone();
+        if (!world || !world->Pauser) Set(false);
+        return s_active;
+    }
+}
+
+// Live stats feed for a local dashboard. Sends JSON datagrams to 127.0.0.1:stats_feed_port.
 //   "pos"  10x per second: hero positions and health
 //   "full"  2x per second: everything the scoreboard needs (only stats that are not zero)
+//   "pause" every second while the match is paused, and once when it goes on
+// The dashboard can send {"pause": true} or {"pause": false} back to the socket these come from.
 // The socket is non-blocking and UDP needs no listener, so the game never waits for the dashboard.
 namespace StatsFeed {
     static const float POS_INTERVAL = 0.1f;
     static const float FULL_INTERVAL = 0.5f;
+    static const float PAUSE_INTERVAL = 1.0f;
 
     static SOCKET s_socket = INVALID_SOCKET;
     static sockaddr_in s_target{};
@@ -1941,6 +1994,30 @@ namespace StatsFeed {
         const std::string text = Json::FastWriter().write(msg);
         sendto(s_socket, text.c_str(), static_cast<int>(text.size()), 0,
                reinterpret_cast<const sockaddr*>(&s_target), sizeof(s_target));
+    }
+
+    static void SendPause() {
+        Json::Value root;
+        root["type"] = "pause";
+        root["session"] = s_session;
+        root["paused"] = Pause::s_active;
+        Send(root);
+    }
+
+    static void Receive() {
+        char buffer[256];
+        for (int i = 0; i < 16; i++) {
+            sockaddr_in from{};
+            int fromSize = sizeof(from);
+            const int size = recvfrom(s_socket, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&from), &fromSize);
+            if (size < 0 && WSAGetLastError() == WSAECONNRESET) continue;   // an earlier packet found no dashboard
+            if (size <= 0) break;
+            if (from.sin_addr.s_addr != s_target.sin_addr.s_addr || from.sin_port != s_target.sin_port) continue;
+            Json::Value msg;
+            if (!Json::Reader().parse(buffer, buffer + size, msg, false) || !msg.isObject() || !msg["pause"].isBool()) continue;
+            Pause::Set(msg["pause"].asBool());
+            SendPause();
+        }
     }
 
     // Stat label without "GameplayStat.", or empty for labels the dashboard has no use for.
@@ -2049,6 +2126,7 @@ namespace StatsFeed {
             root["players"].append(Hero(ps, full));
         }
         if (full) {
+            root["can_pause"] = true;
             root["elapsed"] = gs->ElapsedTime;
             root["match_state"] = gs->MatchState.ToString();
             root["winner"] = static_cast<int>(gs->WinningTeamNum);
@@ -2089,6 +2167,15 @@ namespace StatsFeed {
         sinceFull += dt;
         if (sinceFull >= FULL_INTERVAL) { sinceFull = sincePos = 0.0f; Sample(matchTime, true); }
         else if (sincePos >= POS_INTERVAL) { sincePos = 0.0f; Sample(matchTime, false); }
+        Receive();
+    }
+
+    // In place of Tick while the match is paused.
+    void TickPaused(float dt) {
+        static float since = 0.0f;
+        since += dt;
+        if (since >= PAUSE_INTERVAL) { since = 0.0f; SendPause(); }
+        Receive();
     }
 }
 
@@ -2140,7 +2227,7 @@ namespace BotOrders {
 
     static void Say(int team, const char* message, APlayerState* to) {
         if (!to) return;
-        s_answers[team] = { message, to, (std::max)(GetTickCount64() + 1200, s_lastAnswer[team] + 3000) };
+        s_answers[team] = { message, to, (std::max)(Pause::Now() + 1200, s_lastAnswer[team] + 3000) };
     }
 
     // The living bot closest to the player answers.
@@ -2192,17 +2279,17 @@ namespace BotOrders {
 
     void Tick() {
         for (int team = 0; team < 2; team++) {
-            if (!s_answers[team].message || GetTickCount64() < s_answers[team].at) continue;
+            if (!s_answers[team].message || Pause::Now() < s_answers[team].at) continue;
             const Answer answer = s_answers[team];
             s_answers[team] = Answer();
-            s_lastAnswer[team] = GetTickCount64();
+            s_lastAnswer[team] = Pause::Now();
             Send(team, answer);
         }
     }
 
     static Order* Running(Order& order, int team) {
         if (order.kind == Kind::None) return nullptr;
-        if (GetTickCount64() >= order.until) {
+        if (Pause::Now() >= order.until) {
             std::cout << "[ORDER] #" << order.id << " team=" << team << " ended" << std::endl;
             order = Order();
             return nullptr;
@@ -2296,7 +2383,7 @@ namespace BotOrders {
     void Give(int team, Order order, APlayerState* issuer, float seconds = 0.0f) {
         order.issuer = issuer;
         order.id = ++s_lastId;
-        order.until = GetTickCount64() + (seconds > 0.0f ? static_cast<ULONGLONG>(seconds * 1000.0f)
+        order.until = Pause::Now() + (seconds > 0.0f ? static_cast<ULONGLONG>(seconds * 1000.0f)
             : order.kind == Kind::Retreat ? RETREAT_MS : IsBoss(order.kind) || IsCamp(order.kind) ? TARGET_MS
             : static_cast<ULONGLONG>(ServerConfig::BotOrderSeconds) * 1000);
         if (order.kind == Kind::Careful) s_careful[team][order.lane] = order;
@@ -4108,6 +4195,17 @@ namespace Hooking {
         if (s_vehCatchCount > 0) {
             std::cout << "[VEH] Exceptions abgefangen: " << s_vehCatchCount << std::endl;
             s_vehCatchCount = 0;
+        }
+
+        // Everything below counts match time, so it stands still with the match.
+        if (Pause::Active()) {
+            StatsFeed::TickPaused(deltatime);
+            const double pausedPreEndMs = QpcMs();
+            const int pausedRet = SafeOrigGameEngineTick(origGameEngineTick, gameengine, deltatime, a3, 0, 0);
+            s_lastPreMs = pausedPreEndMs - tickStartMs;
+            s_lastEngMs = QpcMs() - pausedPreEndMs;
+            g_tickBeginMs = 0;
+            return pausedRet;
         }
 
         {
@@ -6356,8 +6454,8 @@ namespace Hooking {
 
                 // Orders for a team that has no player to give them.
                 static ULONGLONG s_captainNext = 0;
-                if (ServerConfig::BotOrdersEnabled && ServerConfig::BotCaptain != 0 && GetTickCount64() >= s_captainNext) {
-                    s_captainNext = GetTickCount64() + 2000;
+                if (ServerConfig::BotOrdersEnabled && ServerConfig::BotCaptain != 0 && Pause::Now() >= s_captainNext) {
+                    s_captainNext = Pause::Now() + 2000;
                     static BotCaptain::State s_captains[2];
                     bool hasPlayer[2] = { false, false };
                     if (auto* captainGs = Globals::GetGameState<AOrionGameState_MOBA>()) {
