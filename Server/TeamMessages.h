@@ -11,7 +11,8 @@ namespace TeamMessages {
         None, Cancel,
         AttackLeft, AttackMiddle, AttackRight,
         DefendLeft, DefendMiddle, DefendRight, DefendCore,
-        Follow, Retreat, OrbPrime
+        CarefulLeft, CarefulMiddle, CarefulRight,
+        Follow, Retreat, OrbPrime, Fangtooth, GoldCamp, RiverCamp, Thanks
     };
 
     using Mapping = std::unordered_map<std::string, Action>;
@@ -22,7 +23,10 @@ namespace TeamMessages {
             { "attack_left", Action::AttackLeft }, { "attack_middle", Action::AttackMiddle }, { "attack_right", Action::AttackRight },
             { "defend_left", Action::DefendLeft }, { "defend_middle", Action::DefendMiddle }, { "defend_right", Action::DefendRight },
             { "defend_core", Action::DefendCore },
+            { "careful_left", Action::CarefulLeft }, { "careful_middle", Action::CarefulMiddle }, { "careful_right", Action::CarefulRight },
             { "follow", Action::Follow }, { "retreat", Action::Retreat }, { "orb_prime", Action::OrbPrime },
+            { "fangtooth", Action::Fangtooth }, { "gold_camp", Action::GoldCamp }, { "river_camp", Action::RiverCamp },
+            { "thanks", Action::Thanks },
         };
         return actions;
     }
@@ -33,9 +37,15 @@ namespace TeamMessages {
             { "AlertRetreat", Action::Retreat },
             { "AlertNeedHelp", Action::Follow },
             { "AlertHelp_Left", Action::Follow }, { "AlertHelp_Mid", Action::Follow }, { "AlertHelp_Right", Action::Follow },
+            { "AlertMissing_Left", Action::Thanks }, { "AlertMissing_Mid", Action::Thanks }, { "AlertMissing_Right", Action::Thanks },
+            { "AlertMissing_Stealth", Action::Thanks },
+            { "AlertOMW", Action::Thanks }, { "AlertOMW_Left", Action::Thanks }, { "AlertOMW_Mid", Action::Thanks }, { "AlertOMW_Right", Action::Thanks },
             { "AttackLeft", Action::AttackLeft }, { "AttackMiddle", Action::AttackMiddle }, { "AttackRight", Action::AttackRight },
-            { "AttackOrbPrime", Action::OrbPrime },
+            { "AttackOrbPrime", Action::OrbPrime }, { "AttackCamps", Action::Fangtooth },
+            { "AttackGoldBuff", Action::GoldCamp }, { "AttackRiver", Action::RiverCamp },
             { "DefendLeftLane", Action::DefendLeft }, { "DefendMiddleLane", Action::DefendMiddle }, { "DefendRightLane", Action::DefendRight },
+            { "DefensiveCareLeft", Action::CarefulLeft }, { "DefensiveCareMid", Action::CarefulMiddle }, { "DefensiveCareRight", Action::CarefulRight },
+            { "DefensiveCareJung", Action::Thanks },
             { "NotifyFollowMe", Action::Follow }, { "NotifyGroupUp", Action::Follow },
             { "NotifyCancel", Action::Cancel },
         };
