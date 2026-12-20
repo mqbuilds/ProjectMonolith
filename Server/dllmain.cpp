@@ -38,6 +38,7 @@
 
 #include "json/json.h"
 #include "BotCaptain.h"
+#include "TeamMessages.h"
 
 namespace Hooking {
     extern volatile long long g_diagTickCounter;
@@ -76,6 +77,8 @@ namespace ServerConfig {
     int   BotOrderSeconds          = 30;
     int   BotCaptain               = 0;      // gives a team's bots orders: 0 = off, 1 = teams without players, 2 = red, 3 = blue
     int   BotOrdersPort            = 0;      // also take orders as JSON over UDP, 127.0.0.1 only; 0 = off
+    bool  CustomTeamMessages       = false;  // use the player's own choices in team_messages
+    TeamMessages::Mapping TeamMessageActions; // those choices, empty while they are off
 
     inline SDK::EAIBotDifficulty ParseDifficulty(const std::string& s) {
         std::string lo; lo.reserve(s.size());
@@ -105,6 +108,10 @@ namespace ServerConfig {
             std::cout << "[CONFIG] server.json parse FAILED: "
                       << reader.getFormattedErrorMessages()
                       << " - using code defaults" << std::endl;
+            return;
+        }
+        if (!root.isObject()) {
+            std::cout << "[CONFIG] server.json is not a JSON object - using code defaults" << std::endl;
             return;
         }
 
@@ -153,6 +160,7 @@ namespace ServerConfig {
         readHeroes("blue_team_heroes",               BlueTeamHeroes);
         readHeroes("red_team_heroes",                RedTeamHeroes);
         if (root["gems"].isArray()) {
+            Gems.clear();
             for (const Json::Value& gem : root["gems"]) if (gem.isString()) Gems.insert(gem.asString());
         }
         readBool  ("enable_boss_mod",                EnableBossMod);
@@ -172,6 +180,18 @@ namespace ServerConfig {
         readInt   ("bot_order_seconds",              BotOrderSeconds,          5, 300);
         readInt   ("bot_captain",                    BotCaptain,               0, 3);
         readInt   ("bot_orders_port",                BotOrdersPort,            0, 65535);
+        readBool  ("custom_team_messages",           CustomTeamMessages);
+        TeamMessageActions.clear();
+        if (CustomTeamMessages && root["team_messages"].isObject()) {
+            static std::set<std::string> warned;    // this runs several times per match
+            for (const std::string& message : root["team_messages"].getMemberNames()) {
+                const Json::Value& action = root["team_messages"][message];
+                TeamMessages::Action parsed;
+                if (action.isString() && TeamMessages::Parse(action.asString(), parsed)) TeamMessageActions[message] = parsed;
+                else if (warned.insert(message).second)
+                    std::cout << "[ORDER] WARN team_messages: unknown action for " << message << " - using the standard one" << std::endl;
+            }
+        }
 
         std::cout << "[CONFIG] Loaded server.json:" << std::endl
                   << "[CONFIG]   enable_buff_patch              = " << (EnableBuffPatch ? "true" : "false") << std::endl
@@ -2110,35 +2130,46 @@ namespace BotOrders {
     // Left and right are seen from the team's own base, the bot code's lanes from the blue base.
     static int PhysLane(int team, int lane) { return team == 1 ? lane : 2 - lane; }
 
-    static bool Translate(EAITeamCommEvent event, int team, Order& order) {
-        const int e = static_cast<int>(event);
+    using TeamMessages::Action;
+
+    static Action ActionOf(EAITeamCommEvent event) {
         switch (event) {
-        case EAITeamCommEvent::Attack_Left:
-        case EAITeamCommEvent::Attack_Middle:
-        case EAITeamCommEvent::Attack_Right:
-            order.kind = Kind::Attack;
-            order.lane = PhysLane(team, e - static_cast<int>(EAITeamCommEvent::Attack_Left));
-            return true;
-        case EAITeamCommEvent::Defend_Left:
-        case EAITeamCommEvent::Defend_Middle:
-        case EAITeamCommEvent::Defend_Right:
-            order.kind = Kind::Defend;
-            order.lane = PhysLane(team, e - static_cast<int>(EAITeamCommEvent::Defend_Left));
-            return true;
+        case EAITeamCommEvent::Attack_Left:   return Action::AttackLeft;
+        case EAITeamCommEvent::Attack_Middle: return Action::AttackMiddle;
+        case EAITeamCommEvent::Attack_Right:  return Action::AttackRight;
+        case EAITeamCommEvent::Defend_Left:   return Action::DefendLeft;
+        case EAITeamCommEvent::Defend_Middle: return Action::DefendMiddle;
+        case EAITeamCommEvent::Defend_Right:  return Action::DefendRight;
         case EAITeamCommEvent::NeedHelp:
-        case EAITeamCommEvent::GroupUp:    order.kind = Kind::Follow;   return true;
-        case EAITeamCommEvent::Retreat:    order.kind = Kind::Retreat;  return true;
-        case EAITeamCommEvent::Attack_Orb: order.kind = Kind::OrbPrime; return true;
-        default: return false;
+        case EAITeamCommEvent::GroupUp:       return Action::Follow;
+        case EAITeamCommEvent::Retreat:       return Action::Retreat;
+        case EAITeamCommEvent::Attack_Orb:    return Action::OrbPrime;
+        default:                              return Action::None;
         }
     }
 
-    // The game's data has no event for Retreat and Follow me, and a wrong one for Help mid.
-    static bool Translate(const std::string& message, EAITeamCommEvent event, int team, Order& order) {
-        if (message == "AlertRetreat")   event = EAITeamCommEvent::Retreat;
-        if (message == "NotifyFollowMe") event = EAITeamCommEvent::GroupUp;
-        if (message == "AlertHelp_Mid")  event = EAITeamCommEvent::NeedHelp;
-        return Translate(event, team, order);
+    static Order OrderOf(Action action, int team) {
+        const auto inLane = [&](Kind kind, Action left) {
+            Order order;
+            order.kind = kind;
+            order.lane = PhysLane(team, static_cast<int>(action) - static_cast<int>(left));
+            return order;
+        };
+        Order order;
+        switch (action) {
+        case Action::AttackLeft:
+        case Action::AttackMiddle:
+        case Action::AttackRight: return inLane(Kind::Attack, Action::AttackLeft);
+        case Action::DefendLeft:
+        case Action::DefendMiddle:
+        case Action::DefendRight: return inLane(Kind::Defend, Action::DefendLeft);
+        case Action::DefendCore:  order.kind = Kind::Defend;   break;
+        case Action::Follow:      order.kind = Kind::Follow;   break;
+        case Action::Retreat:     order.kind = Kind::Retreat;  break;
+        case Action::OrbPrime:    order.kind = Kind::OrbPrime; break;
+        default: break;
+        }
+        return order;
     }
 
     void Give(int team, Order order, APlayerState* issuer, float seconds = 0.0f) {
@@ -2151,6 +2182,11 @@ namespace BotOrders {
                   << " lane=" << order.lane << std::endl;
     }
 
+    static void Do(Action action, int team, APlayerState* issuer) {
+        if (action == Action::Cancel) s_orders[team].until = 0;
+        else if (action != Action::None) Give(team, OrderOf(action, team), issuer);
+    }
+
     // ServerBroadcastTeamComm, sent by a player's client.
     void OnTeamComm(UObject* object, void* params) {
         if (!ServerConfig::BotOrdersEnabled || !params || !IsValidUE4Object(object)) return;
@@ -2160,25 +2196,28 @@ namespace BotOrders {
         const int team = static_cast<int>(reinterpret_cast<AOrionPlayerState_Game*>(ps)->GetTeamNum());
         if (team != 0 && team != 1) return;
         const std::string message = reinterpret_cast<UObject*>(data)->GetName();
-        Order order;
-        const bool known = Translate(message, data->AITeamCommEvent, team, order);
-        const bool cancel = message == "NotifyCancel";
+        const Action action = TeamMessages::For(message, ServerConfig::TeamMessageActions);
         std::cout << "[ORDER] message " << message << " event=" << static_cast<int>(data->AITeamCommEvent)
-                  << " team=" << team << (known ? "" : cancel ? " -> cancel" : " -> not an order") << std::endl;
-        if (known) Give(team, order, ps);
-        else if (cancel) s_orders[team].until = 0;
+                  << " team=" << team << " -> " << TeamMessages::Name(action) << std::endl;
+        Do(action, team, ps);
     }
 
-    // {"team": 0, "event": 20, "player": "<PlayerState name>"}: event is an EAITeamCommEvent,
-    // player is whom to follow.
+    // {"team": 0, "action": "attack_left", "player": "<PlayerState name>"}: player is whom to follow.
+    // "event" with the number of an EAITeamCommEvent works in place of "action".
     static void OnPacket(const char* text, int size) {
         Json::Value msg;
         if (!Json::Reader().parse(text, text + size, msg, false) || !msg.isObject()) return;
-        if (!msg["team"].isInt() || !msg["event"].isInt()) return;
-        const int team = msg["team"].asInt(), event = msg["event"].asInt();
-        if (team < 0 || team > 1 || event < 0 || event >= static_cast<int>(EAITeamCommEvent::MAX)) return;
-        Order order;
-        if (!Translate(static_cast<EAITeamCommEvent>(event), team, order)) return;
+        if (!msg["team"].isInt()) return;
+        const int team = msg["team"].asInt();
+        if (team < 0 || team > 1) return;
+        Action action = Action::None;
+        if (msg["action"].isString()) {
+            if (!TeamMessages::Parse(msg["action"].asString(), action)) return;
+        }
+        else if (msg["event"].isInt()) {
+            const int event = msg["event"].asInt();
+            if (event >= 0 && event < static_cast<int>(EAITeamCommEvent::MAX)) action = ActionOf(static_cast<EAITeamCommEvent>(event));
+        }
         APlayerState* issuer = nullptr;
         auto* gs = Globals::GetGameState<AOrionGameState_MOBA>();
         if (msg["player"].isString() && IsValidUE4Object(gs)) {
@@ -2188,7 +2227,7 @@ namespace BotOrders {
                 if (IsValidUE4Object(ps) && reinterpret_cast<UObject*>(ps)->GetName() == name) issuer = ps;
             }
         }
-        Give(team, order, issuer);
+        Do(action, team, issuer);
     }
 
     void PollPort() {
