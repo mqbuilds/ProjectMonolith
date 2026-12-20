@@ -3112,7 +3112,8 @@ namespace Hooking {
                         if (IsValidUE4Object(eqComp->AllCards.Data) && handIdx < eqComp->AllCards.NumElements) {
                             UOrionGameplayCard* eqCard = eqComp->AllCards.Data[handIdx];
                             if (IsValidUE4Object(eqCard)) {
-                                if (!COMPARE_MATERIALIZED) {
+                                // Only when the game granted nothing itself: a second grant counts everything twice.
+                                if (!COMPARE_MATERIALIZED && eqCard->ItemAbilityHandles.NumElements == 0) {
                                     SafeGrantItemAbilities(eqCard);
                                     int eqLvl = 11;
                                     SafeSetSpecLevels(reinterpret_cast<uintptr_t>(eqCard), eqLvl);
@@ -3943,6 +3944,7 @@ namespace Hooking {
                         nc->Outer = TargetOwner;
                         nc->AdjustedCardCost = cd.CardDefinition->CardCost;
                         nc->CardLevel = cd.CardLevel;
+                        nc->UniformPropertyLevelOverride = 11;  // the level bots' cards use for stats and effects
                         if (nc->ItemAbilityHandles.NumElements > 0) pbGranted++;
                         pbBuilt.push_back(nc);
                     }
