@@ -3070,7 +3070,9 @@ namespace Hooking {
                 return ret;
             }
         }
-        static std::unordered_map<UFunction*, std::string> s_funcNameCache;
+        // One cache per thread: the engine also calls ProcessEvent off the game thread (e.g. while loading), and a
+        // shared map written by two threads at once can corrupt a bucket chain, so find() loops forever.
+        static thread_local std::unordered_map<UFunction*, std::string> s_funcNameCache;
         auto funcNameIt = s_funcNameCache.find(function);
         if (funcNameIt == s_funcNameCache.end())
             funcNameIt = s_funcNameCache.emplace(function, function->GetFullName()).first;
