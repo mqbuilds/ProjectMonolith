@@ -62,6 +62,6 @@ jobs:
         run: |
           gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" -q .body \
             | python3 tools/release_notes.py > changes.md
-          { cat dist/RELEASE_NOTES.md; echo; cat changes.md; } > notes.md
+          { cat changes.md; echo; cat dist/RELEASE_NOTES.md; } > notes.md
           gh release create "$TAG" "dist/ProjectMonolith-$TAG.zip" dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md --draft --verify-tag

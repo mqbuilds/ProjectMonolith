@@ -50,16 +50,21 @@ $sums = @("$(Get-Sha256 $zip)  $name") + @($Dlls | ForEach-Object { "$(Get-Sha25
 [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), (($sums -join "`n") + "`n"))
 
 $notes = @"
+## Install
+
+Unzip into the game's ``OrionGame\Binaries\Win64`` folder, then follow HOW_TO_PLAY.md.
+
+## Verify
+
 Built by GitHub Actions from commit $Commit.
 
-Install: unzip into the game's ``OrionGame\Binaries\Win64`` folder, then follow HOW_TO_PLAY.md.
-
-Check the download (PowerShell): ``Get-FileHash $name`` must match the first line below.
-Check where it was built: ``gh attestation verify $name -R $Repo``.
+In PowerShell, ``Get-FileHash $name`` must match the first line:
 
 ``````
 $($sums -join "`n")
 ``````
+
+Build attestation: ``gh attestation verify $name -R $Repo``
 "@
-[IO.File]::WriteAllText((Join-Path $dist 'RELEASE_NOTES.md'), $notes)
+[IO.File]::WriteAllText((Join-Path $dist 'RELEASE_NOTES.md'), ($notes -replace "`r", '') + "`n")
 Write-Host "Packaged $zip"
