@@ -3,7 +3,14 @@
 You need your own, legitimately obtained copy of the game client (v45). This project does not
 provide it and does not link to it.
 
-## 1. Build (once)
+## 1. Download or build (once)
+
+**Easiest: download a release.** On the GitHub page of this project open **Releases** and download
+`ProjectMonolith-<version>.zip`. To check the download, run `Get-FileHash ProjectMonolith-<version>.zip`
+in PowerShell: the hash must match the first line of `SHA256SUMS.txt` on the release page. Extract the
+ZIP and continue with section 2; the DLLs and scripts are all in it.
+
+**Or build it yourself:**
 
 1. **Download the source code:** on the GitHub page of this project click the green
    **Code** button → **Download ZIP**. **Extract** the ZIP into a folder of your choice
