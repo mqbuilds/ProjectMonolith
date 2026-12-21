@@ -3112,7 +3112,8 @@ namespace Hooking {
                         if (IsValidUE4Object(eqComp->AllCards.Data) && handIdx < eqComp->AllCards.NumElements) {
                             UOrionGameplayCard* eqCard = eqComp->AllCards.Data[handIdx];
                             if (IsValidUE4Object(eqCard)) {
-                                if (!COMPARE_MATERIALIZED) {
+                                // Only when the game granted nothing itself: a second grant counts everything twice.
+                                if (!COMPARE_MATERIALIZED && eqCard->ItemAbilityHandles.NumElements == 0) {
                                     SafeGrantItemAbilities(eqCard);
                                     int eqLvl = 11;
                                     SafeSetSpecLevels(reinterpret_cast<uintptr_t>(eqCard), eqLvl);
@@ -3893,7 +3894,7 @@ namespace Hooking {
                         Gem->CurrentItemState = EOrionGameplayItemState::Available;
 
                         void** PtrArray = reinterpret_cast<void**>(Gem);
-                        for (int offset = 1; offset < 80; offset++) {
+                        for (int offset = 1; offset < static_cast<int>(sizeof(UOrionGameplayGem) / sizeof(void*)); offset++) {
                             if (OldData.Deck && PtrArray[offset] == OldData.Deck) PtrArray[offset] = Target;
                             if (OldData.PS && PtrArray[offset] == OldData.PS) PtrArray[offset] = TargetOwner;
                             if (OldData.Pawn && HumanPawn && PtrArray[offset] == OldData.Pawn) PtrArray[offset] = HumanPawn;
@@ -3943,6 +3944,7 @@ namespace Hooking {
                         nc->Outer = TargetOwner;
                         nc->AdjustedCardCost = cd.CardDefinition->CardCost;
                         nc->CardLevel = cd.CardLevel;
+                        nc->UniformPropertyLevelOverride = 11;  // the level bots' cards use for stats and effects
                         if (nc->ItemAbilityHandles.NumElements > 0) pbGranted++;
                         pbBuilt.push_back(nc);
                     }
