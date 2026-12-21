@@ -53,6 +53,7 @@ namespace ServerConfig {
     std::string RedTeamDifficulty  = "veteran";
     std::string BlueTeamHeroes[5];           // hero of the bot in each role (offlane, mid, carry, support, jungle), "" = random
     std::string RedTeamHeroes[5];
+    std::set<std::string> Gems;              // gems the players get, one per attribute and rank; empty = from the bots' decks
 
     bool  EnableBossMod            = true;
     float BossMaxHpMult            = 0.9f;
@@ -150,6 +151,9 @@ namespace ServerConfig {
         readString("red_team_difficulty",            RedTeamDifficulty);
         readHeroes("blue_team_heroes",               BlueTeamHeroes);
         readHeroes("red_team_heroes",                RedTeamHeroes);
+        if (root["gems"].isArray()) {
+            for (const Json::Value& gem : root["gems"]) if (gem.isString()) Gems.insert(gem.asString());
+        }
         readBool  ("enable_boss_mod",                EnableBossMod);
         readFloat ("boss_regen_mult",                BossRegenMult,            0.01f, 0.59f);
         readFloat ("boss_maxhp_mult",                BossMaxHpMult,            0.01f, 10.0f);
@@ -3421,6 +3425,40 @@ namespace Hooking {
         }
     }
 
+    // Puts the picked gems in their slots and fills the slots the bots' decks left empty.
+    void AddPickedGems(UObject* owner, std::vector<UOrionGameplayGem*>& gems, std::vector<OldBotData>& oldData) {
+        UOrionMcpCuratedDeckItemDefinition* deck = nullptr;
+        for (UOrionMcpCuratedDeckItemDefinition* d : SDKUtils::GetAllObjectsOfType<UOrionMcpCuratedDeckItemDefinition>()) {
+            if (IsValidUE4Object(d) && reinterpret_cast<UObject*>(d)->GetName() == "Base_Deck_AllAssets") { deck = d; break; }
+        }
+        if (!deck) return;
+        // The game's own gem factory for curated decks; it also fills in the ability levels.
+        auto CreateGem = reinterpret_cast<UOrionGameplayGem* (*)(UObject*, const FCuratedGemData*)>(Globals::ModuleBase + 0x6C93D0);
+        constexpr int BOT_GEM_LEVEL = 11;
+        const auto slotOf = [](const UOrionMcpGemItemDefinition* def) { return static_cast<int>(def->GemBranch) * 256 + static_cast<int>(def->GemRank); };
+        std::map<int, size_t> slots;
+        for (size_t i = 0; i < gems.size(); i++) slots[slotOf(reinterpret_cast<UOrionMcpGemItemDefinition*>(gems[i]->SourceItemDefinition))] = i;
+
+        for (const bool picksOnly : { true, false }) {
+            for (int i = 0; i < deck->CuratedGems.NumElements; i++) {
+                UOrionMcpGemItemDefinition* def = deck->CuratedGems.Data[i].GemDefinition;
+                if (!IsValidUE4Object(def)) continue;
+                auto it = slots.find(slotOf(def));
+                if (picksOnly ? !ServerConfig::Gems.count(reinterpret_cast<UObject*>(def)->GetName()) : it != slots.end()) continue;
+                if (it != slots.end() && reinterpret_cast<UObject*>(gems[it->second]->SourceItemDefinition) == reinterpret_cast<UObject*>(def)) continue;
+
+                alignas(FCuratedGemData) unsigned char entry[sizeof(FCuratedGemData)];
+                memcpy(entry, &deck->CuratedGems.Data[i], sizeof(entry));
+                reinterpret_cast<FCuratedGemData*>(entry)->GemLevel = BOT_GEM_LEVEL;
+                UOrionGameplayGem* gem = CreateGem(owner, reinterpret_cast<FCuratedGemData*>(entry));
+                if (!IsValidUE4Object(gem)) continue;
+                gem->UniformPropertyLevelOverride = BOT_GEM_LEVEL;
+                if (it != slots.end()) { gems[it->second] = gem; oldData[it->second] = OldBotData(); }
+                else { slots[slotOf(def)] = gems.size(); gems.push_back(gem); oldData.push_back(OldBotData()); }
+            }
+        }
+    }
+
     void StealBotDeckForHumans() {
         std::cout << "[HOST] Robin Hood Hack: Finale Version (Karten-Duplikate ERLAUBT, Gem-Filter AKTIV, UI & GRAUER-SLOT FIX!)" << std::endl;
 
@@ -3560,6 +3598,11 @@ namespace Hooking {
                     }
                 }
             }
+
+            if (!reinterpret_cast<APlayerState*>(TargetOwner)->bIsABot) AddPickedGems(TargetOwner, ExclusiveGems, GemOldData);
+            std::cout << "[GEMS]";
+            for (UOrionGameplayGem* Gem : ExclusiveGems) std::cout << " " << reinterpret_cast<UObject*>(Gem->SourceItemDefinition)->GetName();
+            std::cout << std::endl;
 
             if (!ExclusiveGems.empty()) {
                 Target->AllGems.Data = reinterpret_cast<UOrionGameplayGem**>(EngineLogic::Malloc(sizeof(UOrionGameplayGem*) * ExclusiveGems.size(), 0));
