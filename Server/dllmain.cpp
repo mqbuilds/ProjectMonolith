@@ -79,6 +79,7 @@ namespace ServerConfig {
     int   BotOrdersPort            = 0;      // also take orders as JSON over UDP, 127.0.0.1 only; 0 = off
     bool  CustomTeamMessages       = false;  // use the player's own choices in team_messages
     TeamMessages::Mapping TeamMessageActions; // those choices, empty while they are off
+    bool  GemsOnlyPicked           = false;  // the players get only the gems in "gems" (none if it is empty), not the bots' gems as well
     int   SurrenderInitialCooldownSec = -1;  // seconds before a team may start its first surrender vote; -1 = the game's own value
 
     inline SDK::EAIBotDifficulty ParseDifficulty(const std::string& s) {
@@ -183,6 +184,7 @@ namespace ServerConfig {
         readInt   ("bot_orders_port",                BotOrdersPort,            0, 65535);
         readBool  ("custom_team_messages",           CustomTeamMessages);
         readInt   ("surrender_initial_cooldown_sec", SurrenderInitialCooldownSec, -1, 3600);
+        readBool  ("gems_only_picked",               GemsOnlyPicked);
         TeamMessageActions.clear();
         if (CustomTeamMessages && root["team_messages"].isObject()) {
             static std::set<std::string> warned;    // this runs several times per match
@@ -214,7 +216,8 @@ namespace ServerConfig {
                   << "[CONFIG]   auto_start_max_wait_sec        = " << AutoStartMaxWaitSec << std::endl
                   << "[CONFIG]   auto_fill_bots                 = " << (AutoFillBots ? "true" : "false") << std::endl
                   << "[CONFIG]   auto_start_delay_sec           = " << AutoStartDelaySec << std::endl
-                  << "[CONFIG]   surrender_initial_cooldown_sec = " << SurrenderInitialCooldownSec << std::endl;
+                  << "[CONFIG]   surrender_initial_cooldown_sec = " << SurrenderInitialCooldownSec << std::endl
+                  << "[CONFIG]   gems_only_picked               = " << (GemsOnlyPicked ? "true" : "false") << std::endl;
     }
 }
 
@@ -3714,12 +3717,14 @@ namespace Hooking {
     }
 
     // Puts the picked gems in their slots and fills the slots the bots' decks left empty.
+    // With gems_only_picked the player gets the picked gems only: the bots' gems are dropped and nothing is filled in.
     void AddPickedGems(UObject* owner, std::vector<UOrionGameplayGem*>& gems, std::vector<OldBotData>& oldData) {
         UOrionMcpCuratedDeckItemDefinition* deck = nullptr;
         for (UOrionMcpCuratedDeckItemDefinition* d : SDKUtils::GetAllObjectsOfType<UOrionMcpCuratedDeckItemDefinition>()) {
             if (IsValidUE4Object(d) && reinterpret_cast<UObject*>(d)->GetName() == "Base_Deck_AllAssets") { deck = d; break; }
         }
         if (!deck) return;
+        if (ServerConfig::GemsOnlyPicked) { gems.clear(); oldData.clear(); }
         // The game's own gem factory for curated decks; it also fills in the ability levels.
         auto CreateGem = reinterpret_cast<UOrionGameplayGem* (*)(UObject*, const FCuratedGemData*)>(Globals::ModuleBase + 0x6C93D0);
         constexpr int BOT_GEM_LEVEL = 11;
@@ -3728,6 +3733,7 @@ namespace Hooking {
         for (size_t i = 0; i < gems.size(); i++) slots[slotOf(reinterpret_cast<UOrionMcpGemItemDefinition*>(gems[i]->SourceItemDefinition))] = i;
 
         for (const bool picksOnly : { true, false }) {
+            if (!picksOnly && ServerConfig::GemsOnlyPicked) break;
             for (int i = 0; i < deck->CuratedGems.NumElements; i++) {
                 UOrionMcpGemItemDefinition* def = deck->CuratedGems.Data[i].GemDefinition;
                 if (!IsValidUE4Object(def)) continue;
@@ -3907,6 +3913,8 @@ namespace Hooking {
             for (UOrionGameplayGem* Gem : ExclusiveGems) std::cout << " " << reinterpret_cast<UObject*>(Gem->SourceItemDefinition)->GetName();
             std::cout << std::endl;
 
+            if (ExclusiveGems.empty() && ServerConfig::GemsOnlyPicked && !reinterpret_cast<APlayerState*>(TargetOwner)->bIsABot)
+                Target->AllGems.NumElements = 0;   // no gems picked: none, not the ones the deck had before
             if (!ExclusiveGems.empty()) {
                 Target->AllGems.Data = reinterpret_cast<UOrionGameplayGem**>(EngineLogic::Malloc(sizeof(UOrionGameplayGem*) * ExclusiveGems.size(), 0));
                 memcpy(Target->AllGems.Data, ExclusiveGems.data(), sizeof(UOrionGameplayGem*) * ExclusiveGems.size());
