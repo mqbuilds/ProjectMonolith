@@ -1932,6 +1932,27 @@ namespace StatsFeed {
         return cache.emplace(name.ComparisonIndex, label).first->second;
     }
 
+    // Names of cards or gems, without "Rebirth_". Cached, because GetName is slow.
+    template <typename T>
+    static Json::Value ItemNames(const TArray<T*>& items) {
+        static std::unordered_map<UObject*, std::string> cache;
+        Json::Value names(Json::arrayValue);
+        if (!items.Data || items.NumElements < 0 || items.NumElements > 200) return names;
+        for (int i = 0; i < items.NumElements; i++) {
+            if (!IsValidUE4Object(items.Data[i])) continue;     // empty slot
+            UObject* def = reinterpret_cast<UObject*>(items.Data[i]->SourceItemDefinition);
+            if (!IsValidUE4Object(def)) continue;
+            auto it = cache.find(def);
+            if (it == cache.end()) {
+                std::string name = def->GetName();
+                if (name.rfind("Rebirth_", 0) == 0) name = name.substr(8);
+                it = cache.emplace(def, name).first;
+            }
+            names.append(it->second);
+        }
+        return names;
+    }
+
     static Json::Value Hero(AOrionPlayerState_Game* ps, bool full) {
         Json::Value p;
         p["state"] = reinterpret_cast<UObject*>(ps)->GetName();
@@ -1959,6 +1980,10 @@ namespace StatsFeed {
             p["level"] = static_cast<int>(ps->XPSet->CurrentLevel);
             p["card_xp"] = static_cast<int>(ps->XPSet->CurrentTotalCardXP);
             p["card_xp_networth"] = static_cast<int>(ps->XPSet->TotalCXPNetWorth);
+        }
+        if (IsValidUE4Object(ps->ItemizationComponent)) {
+            p["cards"] = ItemNames(ps->ItemizationComponent->EquippedCards);
+            p["gems"] = ItemNames(ps->ItemizationComponent->ActiveGems);
         }
         p["ult_ready"] = ps->bIsUltimateReady;
         p["respawn_left"] = ps->GetTimeLeftToRespawn();
