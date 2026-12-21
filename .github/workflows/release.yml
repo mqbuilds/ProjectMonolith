@@ -1,5 +1,6 @@
 # Builds the DLLs on every pull request. A pushed tag (v1.0.0, ...) also publishes a release with the zip,
-# SHA256SUMS.txt, the commit it was built from, and a build attestation (gh attestation verify).
+# SHA256SUMS.txt, the commit it was built from, a build attestation (gh attestation verify) and the list of
+# pull requests merged since the previous release.
 name: Build and release
 
 on:
@@ -57,4 +58,4 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: >
           gh release create "$TAG" "dist/ProjectMonolith-$TAG.zip" dist/SHA256SUMS.txt
-          --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file dist/RELEASE_NOTES.md --verify-tag
+          --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file dist/RELEASE_NOTES.md --generate-notes --verify-tag
