@@ -22,6 +22,14 @@
 #include <string>
 #include <fstream>
 #include <Windows.h>
+#ifndef _WINSOCKAPI_   // full Windows.h already brings Winsock 1.1, which is all StatsFeed needs
+#include <WinSock2.h>
+#endif
+#pragma comment(lib, "ws2_32.lib")
+#include <Psapi.h>
+#include <DbgHelp.h>
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "dbghelp.lib")
 #include <setjmp.h>
 
 #include "MinHook/include/MinHook.h"
@@ -51,6 +59,14 @@ namespace ServerConfig {
     float BossPeriodicLogInterval  = 60.0f;
 
     int   NetClientRate            = 50000;
+
+    bool  AutoStartEnabled         = false;
+    int   AutoStartMinPlayers      = 1;
+    int   AutoStartMaxWaitSec      = 300;
+    bool  AutoFillBots             = true;
+    int   AutoStartDelaySec        = 15;
+
+    int   StatsFeedPort            = 7790;   // UDP on 127.0.0.1 only; 0 = off
 
     inline SDK::EAIBotDifficulty ParseDifficulty(const std::string& s) {
         std::string lo; lo.reserve(s.size());
@@ -125,6 +141,12 @@ namespace ServerConfig {
         readFloat ("boss_stat_epsilon",              BossStatEpsilon,          0.0f,  1000.0f);
         readFloat ("boss_periodic_log_interval_sec", BossPeriodicLogInterval,  1.0f,  3600.0f);
         readInt   ("net_client_rate",                NetClientRate,            10000, 10000000);
+        readBool  ("auto_start_enabled",             AutoStartEnabled);
+        readInt   ("auto_start_min_players",         AutoStartMinPlayers,      0, 10);
+        readInt   ("auto_start_max_wait_sec",        AutoStartMaxWaitSec,      0, 86400);
+        readBool  ("auto_fill_bots",                 AutoFillBots);
+        readInt   ("auto_start_delay_sec",           AutoStartDelaySec,        0, 600);
+        readInt   ("stats_feed_port",                StatsFeedPort,            0, 65535);
 
         std::cout << "[CONFIG] Loaded server.json:" << std::endl
                   << "[CONFIG]   enable_buff_patch              = " << (EnableBuffPatch ? "true" : "false") << std::endl
@@ -139,7 +161,12 @@ namespace ServerConfig {
                   << "[CONFIG]   boss_attack_mult               = " << BossAttackMult << std::endl
                   << "[CONFIG]   boss_stat_epsilon              = " << BossStatEpsilon << std::endl
                   << "[CONFIG]   boss_periodic_log_interval_sec = " << BossPeriodicLogInterval << std::endl
-                  << "[CONFIG]   net_client_rate                = " << NetClientRate << std::endl;
+                  << "[CONFIG]   net_client_rate                = " << NetClientRate << std::endl
+                  << "[CONFIG]   auto_start_enabled             = " << (AutoStartEnabled ? "true" : "false") << std::endl
+                  << "[CONFIG]   auto_start_min_players         = " << AutoStartMinPlayers << std::endl
+                  << "[CONFIG]   auto_start_max_wait_sec        = " << AutoStartMaxWaitSec << std::endl
+                  << "[CONFIG]   auto_fill_bots                 = " << (AutoFillBots ? "true" : "false") << std::endl
+                  << "[CONFIG]   auto_start_delay_sec           = " << AutoStartDelaySec << std::endl;
     }
 }
 
@@ -188,6 +215,43 @@ namespace SDKUtils {
     template <typename T>
     T* GetLastOfType() {
         return UObject::FindObjects<T>().back();
+    }
+
+    struct NamedObject { std::string fullName; EClassCastFlags type; UObject** out; };
+
+    template <typename T>
+    NamedObject Named(const char* fullName, T*& out, EClassCastFlags type = EClassCastFlags::None) {
+        return { fullName, type, reinterpret_cast<UObject**>(&out) };
+    }
+    inline NamedObject NamedClass(const char* fullName, UClass*& out) { return Named(fullName, out, EClassCastFlags::Class); }
+
+    // Same result as one UObject::FindObject per entry (first match wins, already set pointers are kept), but in a
+    // single pass. FindObject builds the full name of every object up to the match, ~0.15 s per lookup; this builds it
+    // only for objects whose own name matches. Names ending in _<number> are not supported (FName stores those apart).
+    inline void FindAll(const char* what, const std::vector<NamedObject>& wanted) {
+        const ULONGLONG startMs = GetTickCount64();
+        std::unordered_multimap<std::string, const NamedObject*> open;
+        for (const NamedObject& w : wanted)
+            if (!*w.out) open.emplace(w.fullName.substr(w.fullName.find_last_of(" .") + 1), &w);
+
+        const int total = UObject::GObjects->Num();
+        for (int i = 0; i < total && !open.empty(); ++i) {
+            UObject* object = UObject::GObjects->GetByIndex(i);
+            if (!object || !object->Class || object->Name.Number != 0) continue;
+            auto range = open.equal_range(object->GetName());
+            if (range.first == range.second) continue;
+            const std::string fullName = object->GetFullName();
+            for (auto it = range.first; it != range.second; ) {
+                if (object->HasTypeFlag(it->second->type) && it->second->fullName == fullName) {
+                    *it->second->out = object;
+                    it = open.erase(it);
+                } else ++it;
+            }
+        }
+        std::cout << "[LOOKUP] " << what << ": " << wanted.size() - open.size() << "/" << wanted.size() << " found in "
+                  << GetTickCount64() - startMs << " ms";
+        for (const auto& missing : open) std::cout << " | missing: " << missing.second->fullName;
+        std::cout << std::endl;
     }
 
 }
@@ -1512,6 +1576,452 @@ namespace Networking {
     }
 }
 
+// Local-play cheat: F10 respawns every connected human's hero at its base, alive or dead.
+// An alive hero is killed with ServerSuicide first; once it is dead, GameModeBase::RestartPlayer
+// spawns a fresh one. Runs on the game thread from GameEngineTickHook.
+namespace LocalCheats {
+    static const int RESPAWN_KEY = VK_F10;
+    static const float KILL_WAIT_SEC = 1.0f;      // how long ServerSuicide gets before the fallback
+    static const float UNPOSSESS_WAIT_SEC = 2.0f; // how long the dead pawn may stay possessed
+    static const float GIVE_UP_SEC = 6.0f;
+
+    struct PendingRespawn {
+        AOrionPlayerController_Game* PC;
+        APawn* OldPawn;
+        float Waited;
+        float DeadFor;
+        bool FallbackKillSent;
+    };
+    static std::vector<PendingRespawn> s_pending;
+
+    static bool IsHeroAlive(APawn* pawn) {
+        if (!pawn || !IsValidUE4Object(pawn)) return false;
+        uint8_t flags = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(pawn) + 0x09E8);
+        return ((flags >> 2) & 1) == 0;
+    }
+
+    static std::string PawnName(APawn* pawn) {
+        return (pawn && IsValidUE4Object(pawn)) ? pawn->GetName() : std::string("<none>");
+    }
+
+    static void QueueRespawnForHumans() {
+        UNetDriver* driver = Networking::GetNetDriver();
+        if (!driver) {
+            std::cout << "[CHEAT] F10: no net driver, nothing to respawn" << std::endl;
+            return;
+        }
+        for (int i = 0; i < driver->ClientConnections.Count(); i++) {
+            UNetConnection* conn = driver->ClientConnections[i];
+            if (!conn || !conn->PlayerController || !IsValidUE4Object(conn->PlayerController)) continue;
+            if (!conn->PlayerController->IsA(AOrionPlayerController_Game::StaticClass())) continue;
+            auto* PC = reinterpret_cast<AOrionPlayerController_Game*>(conn->PlayerController);
+
+            bool alreadyPending = false;
+            for (const PendingRespawn& p : s_pending) if (p.PC == PC) alreadyPending = true;
+            if (alreadyPending) continue;
+
+            APawn* pawn = PC->Pawn;
+            const bool alive = IsHeroAlive(pawn);
+            std::cout << "[CHEAT] F10: respawn " << PC->GetName() << " (hero " << PawnName(pawn)
+                      << (alive ? ", alive -> ServerSuicide" : ", already dead") << ")" << std::endl;
+            if (alive) PC->ServerSuicide();
+            s_pending.push_back({ PC, pawn, 0.0f, 0.0f, false });
+        }
+    }
+
+    // Returns true when this entry is finished (respawned or given up).
+    static bool StepRespawn(PendingRespawn& p, float dt) {
+        p.Waited += dt;
+        if (!IsValidUE4Object(p.PC)) return true;
+        AOrionPlayerController_Game* PC = p.PC;
+        APawn* pawn = PC->Pawn;
+
+        if (IsHeroAlive(pawn) && pawn != p.OldPawn) {
+            // The game's own respawn got there first (e.g. timer was already at 0).
+            std::cout << "[CHEAT] Respawn: " << PC->GetName() << " already has a new hero " << PawnName(pawn) << std::endl;
+            return true;
+        }
+
+        if (IsHeroAlive(pawn)) {
+            if (p.Waited >= KILL_WAIT_SEC && !p.FallbackKillSent) {
+                p.FallbackKillSent = true;
+                std::cout << "[CHEAT] Respawn: ServerSuicide did not kill " << PawnName(pawn)
+                          << ", trying SetHealthCheat(0)" << std::endl;
+                PC->SetHealthCheat(reinterpret_cast<AOrionChar*>(pawn), 0.0f);
+            }
+            if (p.Waited >= GIVE_UP_SEC) {
+                std::cout << "[CHEAT] Respawn: gave up, hero " << PawnName(pawn) << " would not die" << std::endl;
+                return true;
+            }
+            return false;
+        }
+
+        // Hero is dead (or gone). RestartPlayer only spawns a new pawn if the controller holds none.
+        p.DeadFor += dt;
+        if (pawn) {
+            if (p.DeadFor < UNPOSSESS_WAIT_SEC) return false;
+            std::cout << "[CHEAT] Respawn: dead hero still possessed after " << UNPOSSESS_WAIT_SEC
+                      << " s, calling UnPossess" << std::endl;
+            PC->UnPossess();
+            if (PC->Pawn) {
+                std::cout << "[CHEAT] Respawn: UnPossess failed, gave up" << std::endl;
+                return true;
+            }
+        }
+
+        AGameModeBase* GM = Globals::GetGameMode<AGameModeBase>();
+        if (!GM || !IsValidUE4Object(GM)) {
+            std::cout << "[CHEAT] Respawn: no game mode, gave up" << std::endl;
+            return true;
+        }
+        GM->RestartPlayer(PC);
+        APawn* newPawn = PC->Pawn;
+        if (IsHeroAlive(newPawn))
+            std::cout << "[CHEAT] Respawn OK: " << PC->GetName() << " -> " << PawnName(newPawn) << std::endl;
+        else
+            std::cout << "[CHEAT] Respawn: RestartPlayer gave no living hero (pawn " << PawnName(newPawn) << ")" << std::endl;
+        return true;
+    }
+
+    void Tick(float dt, bool matchStarted) {
+        static bool wasDown = false;
+        const bool down = (GetAsyncKeyState(RESPAWN_KEY) & 0x8000) != 0;
+        if (down && !wasDown) {
+            if (matchStarted) QueueRespawnForHumans();
+            else std::cout << "[CHEAT] F10: match not started yet, respawn ignored" << std::endl;
+        }
+        wasDown = down;
+
+        for (size_t i = 0; i < s_pending.size();) {
+            if (StepRespawn(s_pending[i], dt)) s_pending.erase(s_pending.begin() + i);
+            else i++;
+        }
+    }
+}
+
+// Read-only stats probe: writes one JSON line per sample to stats_probe.jsonl.
+// Off unless a file named stats_probe.on exists next to the exe when the match starts.
+namespace StatsProbe {
+    static const float INTERVAL_SEC = 2.0f;
+
+    static Json::Value Vec(const FVector& v) {
+        Json::Value a(Json::arrayValue);
+        a.append(v.X); a.append(v.Y); a.append(v.Z);
+        return a;
+    }
+
+    static Json::Value Player(AOrionPlayerState_Game* ps) {
+        Json::Value p;
+        p["id"] = ps->PlayerId;
+        p["name"] = ps->PlayerName.ToString();
+        p["bot"] = ps->bIsABot != 0;
+        p["state"] = reinterpret_cast<UObject*>(ps)->GetName();
+        if (IsValidUE4Object(ps->TeamInfo)) p["team"] = static_cast<int>(ps->TeamInfo->TeamIndex);
+        if (IsValidUE4Object(ps->HeroDataSpec.HeroData))
+            p["hero"] = reinterpret_cast<UObject*>(ps->HeroDataSpec.HeroData)->GetName();
+
+        if (IsValidUE4Object(ps->CachedPawn)) {
+            p["pawn"] = ps->CachedPawn->GetName();
+            p["pos"] = Vec(ps->CachedPawn->K2_GetActorLocation());
+        }
+        if (IsValidUE4Object(ps->HealthSet)) {
+            p["hp"] = ps->HealthSet->Health;
+            p["hp_max"] = ps->HealthSet->MaxHealth;
+            p["shield"] = ps->HealthSet->Shield;
+        }
+        if (IsValidUE4Object(ps->EnergySet)) {
+            p["energy"] = ps->EnergySet->Energy;
+            p["energy_max"] = ps->EnergySet->MaxEnergy;
+        }
+        if (IsValidUE4Object(ps->XPSet)) {
+            p["level"] = ps->XPSet->CurrentLevel;
+            p["xp_total"] = ps->XPSet->TotalXP;
+            p["card_xp"] = ps->XPSet->CurrentTotalCardXP;
+            p["card_xp_networth"] = ps->XPSet->TotalCXPNetWorth;
+        }
+        if (IsValidUE4Object(ps->CombatSet)) {
+            p["base_power"] = ps->CombatSet->BasePower;
+            p["attack_rating"] = ps->CombatSet->AttackRating;
+        }
+        if (IsValidUE4Object(ps->ItemizationComponent)) {
+            p["cards_all"] = ps->ItemizationComponent->AllCards.Count();
+            p["cards_equipped"] = ps->ItemizationComponent->EquippedCards.Count();
+        }
+        p["score"] = ps->Score;
+        p["kill_streak"] = ps->KillStreakCount;
+        p["death_streak"] = ps->DeathStreakCount;
+        p["respawn_in"] = ps->TimeToRespawn;
+        p["ult_ready"] = ps->bIsUltimateReady;
+        p["points_unspent"] = ps->AbilityPointsUnspent;
+        p["damage_log"] = ps->ServerDamageLog.Count();
+        if (IsValidUE4Object(ps->LastKiller)) p["last_killer"] = ps->LastKiller->PlayerId;
+
+        Json::Value stats(Json::objectValue);
+        auto& list = ps->ReplicatedStats.PlayerStats;
+        if (list.Count() > 0 && list.Count() < 1000) {
+            for (int i = 0; i < list.Count(); i++) {
+                FPlayerStat& st = list[i];
+                Json::Value vals(Json::arrayValue);
+                for (int k = 0; k < 3; k++) vals.append(st.ValueArray[k]);
+                // The label may sit in the base tag or in the Tag member; keep entries apart either way.
+                std::string base = reinterpret_cast<FGameplayTag&>(st.Stat).TagName.ToString();
+                std::string member = st.Stat.Tag.TagName.ToString();
+                std::string key = base != "None" ? base : member != "None" ? member : "#" + std::to_string(i);
+                stats[key] = vals;
+            }
+        }
+        p["stats"] = stats;
+        p["stats_count"] = list.Count();
+
+        Json::Value tracked(Json::objectValue);
+        auto& mcp = ps->GameplayStats.TrackedStats;
+        if (mcp.Count() > 0 && mcp.Count() < 1000)
+            for (int i = 0; i < mcp.Count(); i++) tracked[mcp[i].StatName.ToString()] = mcp[i].Value;
+        p["tracked"] = tracked;
+        return p;
+    }
+
+    static void Sample(float matchTime) {
+        LARGE_INTEGER t0, t1, freq;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+
+        auto* gs = Globals::GetGameState<AOrionGameState_MOBA>();
+        if (!IsValidUE4Object(gs)) return;
+
+        Json::Value root;
+        root["t"] = matchTime;
+        root["elapsed"] = gs->ElapsedTime;
+        root["match_state"] = gs->MatchState.ToString();
+
+        Json::Value teams(Json::arrayValue);
+        for (int i = 0; i < gs->Teams.Count(); i++) {
+            AOrionTeamInfo* ti = gs->Teams[i];
+            if (!IsValidUE4Object(ti)) continue;
+            Json::Value t;
+            t["team"] = static_cast<int>(ti->TeamIndex);
+            t["kills"] = ti->TeamKills;
+            t["deaths"] = ti->TeamDeaths;
+            t["assists"] = ti->TeamAssists;
+            t["minions"] = ti->TeamMinionKills;
+            t["towers"] = ti->TeamTowerKills;
+            t["inhibitors"] = ti->TeamInhibitorKills;
+            t["dragons"] = ti->DragonKills;
+            teams.append(t);
+        }
+        root["teams"] = teams;
+
+        Json::Value players(Json::arrayValue);
+        for (int i = 0; i < gs->PlayerArray.Count(); i++) {
+            APlayerState* ps = gs->PlayerArray[i];
+            if (!IsValidUE4Object(ps) || !ps->IsA(AOrionPlayerState_Game::StaticClass())) continue;
+            players.append(Player(reinterpret_cast<AOrionPlayerState_Game*>(ps)));
+        }
+        root["players"] = players;
+
+        static bool boundsWritten = false;
+        if (!boundsWritten) {
+            boundsWritten = true;
+            for (AOrionMiniMapVolume* v : SDKUtils::GetAllObjectsOfType<AOrionMiniMapVolume>()) {
+                if (!IsValidUE4Object(v) || v->GetFullName().find("Default__") != std::string::npos) continue;
+                FVector origin{}, extent{};
+                v->GetActorBounds(false, &origin, &extent);
+                Json::Value m;
+                m["name"] = v->GetFullName();
+                m["origin"] = Vec(origin);
+                m["extent"] = Vec(extent);
+                if (IsValidUE4Object(v->MiniMapBackground)) m["image"] = v->MiniMapBackground->GetFullName();
+                if (IsValidUE4Object(v->LargeMiniMapBackground)) m["large_image"] = v->LargeMiniMapBackground->GetFullName();
+                for (int i = 0; i < v->MapRotations.Count() && i < 8; i++) {
+                    Json::Value r;
+                    r["team"] = static_cast<int>(v->MapRotations[i].TeamNum);
+                    r["rotation"] = v->MapRotations[i].Rotation;
+                    m["rotations"].append(r);
+                }
+                root["minimap"].append(m);
+            }
+        }
+
+        QueryPerformanceCounter(&t1);
+        root["cost_us"] = static_cast<int>((t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart);
+
+        std::ofstream out("stats_probe.jsonl", std::ios::app);
+        out << Json::FastWriter().write(root);
+    }
+
+    void Tick(float dt, bool matchStarted) {
+        if (!matchStarted) return;
+        static int enabled = -1;
+        if (enabled < 0) {
+            enabled = std::ifstream("stats_probe.on").good() ? 1 : 0;
+            if (enabled) std::cout << "[PROBE] stats probe ON -> stats_probe.jsonl" << std::endl;
+        }
+        if (!enabled) return;
+        static float matchTime = 0.0f, sinceSample = INTERVAL_SEC;
+        matchTime += dt;
+        sinceSample += dt;
+        if (sinceSample < INTERVAL_SEC) return;
+        sinceSample = 0.0f;
+        Sample(matchTime);
+    }
+}
+
+// Read-only live stats feed for a local dashboard. Sends JSON datagrams to 127.0.0.1:stats_feed_port.
+//   "pos"  10x per second: hero positions and health
+//   "full"  2x per second: everything the scoreboard needs (only stats that are not zero)
+// The socket is non-blocking and UDP needs no listener, so the game never waits for the dashboard.
+namespace StatsFeed {
+    static const float POS_INTERVAL = 0.1f;
+    static const float FULL_INTERVAL = 0.5f;
+
+    static SOCKET s_socket = INVALID_SOCKET;
+    static sockaddr_in s_target{};
+    static std::string s_session;
+
+    static bool Open(int port) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+        s_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s_socket == INVALID_SOCKET) return false;
+        u_long nonBlocking = 1;
+        ioctlsocket(s_socket, FIONBIO, &nonBlocking);
+        s_target.sin_family = AF_INET;
+        s_target.sin_port = htons(static_cast<u_short>(port));
+        s_target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        s_session = std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64());
+        return true;
+    }
+
+    static void Send(const Json::Value& msg) {
+        const std::string text = Json::FastWriter().write(msg);
+        sendto(s_socket, text.c_str(), static_cast<int>(text.size()), 0,
+               reinterpret_cast<const sockaddr*>(&s_target), sizeof(s_target));
+    }
+
+    // Stat label without "GameplayStat.", or empty for labels the dashboard has no use for.
+    // Cached per name, because FName::ToString is slow and there are 138 stats per hero.
+    static const std::string& StatLabel(const FName& name) {
+        static std::unordered_map<int32, std::string> cache;
+        auto it = cache.find(name.ComparisonIndex);
+        if (it != cache.end()) return it->second;
+        std::string label = name.ToString();
+        const std::string prefix = "GameplayStat.";
+        if (label.rfind(prefix, 0) != 0) label.clear();
+        else label = label.substr(prefix.size());
+        if (label.rfind("match.tip", 0) == 0 || label.rfind("tutorial", 0) == 0) label.clear();
+        return cache.emplace(name.ComparisonIndex, label).first->second;
+    }
+
+    static Json::Value Hero(AOrionPlayerState_Game* ps, bool full) {
+        Json::Value p;
+        p["state"] = reinterpret_cast<UObject*>(ps)->GetName();
+        if (IsValidUE4Object(ps->CachedPawn)) {
+            const FVector v = ps->CachedPawn->K2_GetActorLocation();
+            p["pos"].append(static_cast<int>(v.X));
+            p["pos"].append(static_cast<int>(v.Y));
+        }
+        if (IsValidUE4Object(ps->HealthSet)) p["hp"] = static_cast<int>(std::ceil(ps->HealthSet->Health));
+        if (!full) return p;
+
+        p["name"] = ps->PlayerName.ToString();
+        p["bot"] = ps->bIsABot != 0;
+        p["team"] = static_cast<int>(ps->TeamInfo->TeamIndex);
+        p["hero"] = reinterpret_cast<UObject*>(ps->HeroDataSpec.HeroData)->GetName();
+        if (IsValidUE4Object(ps->HealthSet)) {
+            p["hp_max"] = static_cast<int>(ps->HealthSet->MaxHealth);
+            p["shield"] = static_cast<int>(ps->HealthSet->Shield);
+        }
+        if (IsValidUE4Object(ps->EnergySet)) {
+            p["energy"] = static_cast<int>(ps->EnergySet->Energy);
+            p["energy_max"] = static_cast<int>(ps->EnergySet->MaxEnergy);
+        }
+        if (IsValidUE4Object(ps->XPSet)) {
+            p["level"] = static_cast<int>(ps->XPSet->CurrentLevel);
+            p["card_xp"] = static_cast<int>(ps->XPSet->CurrentTotalCardXP);
+            p["card_xp_networth"] = static_cast<int>(ps->XPSet->TotalCXPNetWorth);
+        }
+        p["ult_ready"] = ps->bIsUltimateReady;
+        p["respawn_left"] = ps->GetTimeLeftToRespawn();
+        if (IsValidUE4Object(ps->LastKiller))
+            p["last_killer"] = reinterpret_cast<UObject*>(ps->LastKiller)->GetName();
+
+        Json::Value stats(Json::objectValue);
+        auto& list = ps->ReplicatedStats.PlayerStats;
+        if (list.Count() > 0 && list.Count() < 1000) {
+            for (int i = 0; i < list.Count(); i++) {
+                if (list[i].ValueArray[0] == 0) continue;
+                const std::string& label = StatLabel(reinterpret_cast<FGameplayTag&>(list[i].Stat).TagName);
+                if (!label.empty()) stats[label] = list[i].ValueArray[0];
+            }
+        }
+        p["stats"] = stats;
+        return p;
+    }
+
+    static void Sample(float matchTime, bool full) {
+        LARGE_INTEGER t0, t1, freq;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+
+        auto* gs = Globals::GetGameState<AOrionGameState_MOBA>();
+        if (!IsValidUE4Object(gs)) return;
+        Json::Value root;
+        root["type"] = full ? "full" : "pos";
+        root["session"] = s_session;
+        root["t"] = matchTime;
+        root["players"] = Json::Value(Json::arrayValue);
+        for (int i = 0; i < gs->PlayerArray.Count(); i++) {
+            APlayerState* base = gs->PlayerArray[i];
+            if (!IsValidUE4Object(base) || !base->IsA(AOrionPlayerState_Game::StaticClass())) continue;
+            auto* ps = reinterpret_cast<AOrionPlayerState_Game*>(base);
+            if (!IsValidUE4Object(ps->TeamInfo) || !IsValidUE4Object(ps->HeroDataSpec.HeroData)) continue;
+            if (static_cast<int>(ps->TeamInfo->TeamIndex) > 1) continue;   // red and blue only
+            root["players"].append(Hero(ps, full));
+        }
+        if (full) {
+            root["elapsed"] = gs->ElapsedTime;
+            root["match_state"] = gs->MatchState.ToString();
+            root["winner"] = static_cast<int>(gs->WinningTeamNum);
+            root["teams"] = Json::Value(Json::arrayValue);
+            for (int i = 0; i < gs->Teams.Count(); i++) {
+                AOrionTeamInfo* ti = gs->Teams[i];
+                if (!IsValidUE4Object(ti) || static_cast<int>(ti->TeamIndex) > 1) continue;
+                Json::Value t;
+                t["team"] = static_cast<int>(ti->TeamIndex);
+                t["kills"] = ti->TeamKills;
+                t["deaths"] = ti->TeamDeaths;
+                t["assists"] = ti->TeamAssists;
+                t["minions"] = ti->TeamMinionKills;
+                t["towers"] = ti->TeamTowerKills;
+                t["inhibitors"] = ti->TeamInhibitorKills;
+                t["dragons"] = ti->DragonKills;
+                root["teams"].append(t);
+            }
+        }
+        QueryPerformanceCounter(&t1);
+        root["cost_us"] = static_cast<int>((t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart);
+        Send(root);
+    }
+
+    void Tick(float dt, bool matchStarted) {
+        static bool tried = false;
+        static float matchTime = 0.0f, sincePos = 0.0f, sinceFull = FULL_INTERVAL;
+        if (!matchStarted || ServerConfig::StatsFeedPort == 0) return;
+        if (!tried) {
+            tried = true;
+            const bool ok = Open(ServerConfig::StatsFeedPort);
+            std::cout << "[FEED] live stats feed " << (ok ? "-> udp 127.0.0.1:" : "FAILED to open, port ")
+                      << ServerConfig::StatsFeedPort << std::endl;
+        }
+        if (s_socket == INVALID_SOCKET) return;
+        matchTime += dt;
+        sincePos += dt;
+        sinceFull += dt;
+        if (sinceFull >= FULL_INTERVAL) { sinceFull = sincePos = 0.0f; Sample(matchTime, true); }
+        else if (sincePos >= POS_INTERVAL) { sincePos = 0.0f; Sample(matchTime, false); }
+    }
+}
+
 namespace Hooking {
     bool procingCurrentFuncPtrs = false;
 
@@ -1917,18 +2427,65 @@ namespace Hooking {
 
     static std::vector<class AOrionAIBot*> ShadowBots;
 
-    void* ProcessEventHook(UObject* object, UFunction* function, void* params) {
-
-        static UFunction* onAllMontagesEndedFunc = nullptr;
-        static UFunction* onFinishedDyingFunc = nullptr;
-
-        if (!onAllMontagesEndedFunc)
-            onAllMontagesEndedFunc = UObject::FindObject<UFunction>(
+    // Hook targets are resolved lazily, but at most once per second while any is still missing.
+    // (A FindObject/FindClass scan on every ProcessEvent call is very expensive.)
+    static UFunction* onAllMontagesEndedFunc = nullptr;
+    static UFunction* onFinishedDyingFunc = nullptr;
+    static UFunction* internalServerTryActiveAbilityFunction = nullptr;
+    static UFunction* internalServerTryActiveAbilityFunctionWithEventData = nullptr;
+    static UFunction* serverSetReplicatedTargetDataFunction = nullptr;
+    static UFunction* serverSetInputPressedFunc = nullptr;
+    static UFunction* serverSetInputReleasedFunc = nullptr;
+    static UFunction* serverSetReplicatedEventFunc = nullptr;
+    static UClass* waitTargetDataClass = nullptr;
+    static UClass* waitInputPressClass = nullptr;
+    static UClass* waitInputReleaseClass = nullptr;
+    static UFunction* factoryWaitInputPress = nullptr;
+    static UFunction* factoryWaitInputRelease = nullptr;
+    static UFunction* factoryWaitTargetData = nullptr;
+    static UFunction* factoryWaitInputPressWithState = nullptr;
+    static void ResolveHookTargets() {
+        static ULONGLONG s_lastMs = 0;
+        static bool s_all = false;
+        if (s_all) return;
+        const ULONGLONG now = GetTickCount64();
+        if (s_lastMs && now - s_lastMs < 1000) return;
+        s_lastMs = now;
+        if (!onAllMontagesEndedFunc) onAllMontagesEndedFunc = UObject::FindObject<UFunction>(
                 "Function OrionGame.OrionChar.OnAllMontageInstancesEnded");
-
-        if (!onFinishedDyingFunc)
-            onFinishedDyingFunc = UObject::FindObject<UFunction>(
+        if (!onFinishedDyingFunc) onFinishedDyingFunc = UObject::FindObject<UFunction>(
                 "Function OrionGame.OrionChar.OnFinishedDying");
+        if (!internalServerTryActiveAbilityFunction) internalServerTryActiveAbilityFunction = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerTryActivateAbility");
+        if (!internalServerTryActiveAbilityFunctionWithEventData) internalServerTryActiveAbilityFunctionWithEventData = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerTryActivateAbilityWithEventData");
+        if (!serverSetReplicatedTargetDataFunction) serverSetReplicatedTargetDataFunction = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerSetReplicatedTargetData");
+        if (!serverSetInputPressedFunc) serverSetInputPressedFunc = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerSetInputPressed");
+        if (!serverSetInputReleasedFunc) serverSetInputReleasedFunc = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerSetInputReleased");
+        if (!serverSetReplicatedEventFunc) serverSetReplicatedEventFunc = UObject::FindObject<UFunction>(
+                "Function GameplayAbilities.AbilitySystemComponent.ServerSetReplicatedEvent");
+        if (!waitTargetDataClass) waitTargetDataClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitTargetData");
+        if (!waitInputPressClass) waitInputPressClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitInputPress");
+        if (!waitInputReleaseClass) waitInputReleaseClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitInputRelease");
+        if (!factoryWaitInputPress) factoryWaitInputPress = UObject::FindObject<UFunction>(
+                    "Function GameplayAbilities.AbilityTask_WaitInputPress.WaitInputPress");
+        if (!factoryWaitInputRelease) factoryWaitInputRelease = UObject::FindObject<UFunction>(
+                    "Function GameplayAbilities.AbilityTask_WaitInputRelease.WaitInputRelease");
+        if (!factoryWaitTargetData) factoryWaitTargetData = UObject::FindObject<UFunction>(
+                    "Function GameplayAbilities.AbilityTask_WaitTargetData.WaitTargetData");
+        if (!factoryWaitInputPressWithState) factoryWaitInputPressWithState = UObject::FindObject<UFunction>(
+                    "Function OrionGame.OrionAbilityTask_WaitInputPress_WithState.WaitInputPress_WithState");
+        s_all = onAllMontagesEndedFunc && onFinishedDyingFunc && internalServerTryActiveAbilityFunction && internalServerTryActiveAbilityFunctionWithEventData && serverSetReplicatedTargetDataFunction && serverSetInputPressedFunc && serverSetInputReleasedFunc && serverSetReplicatedEventFunc && waitTargetDataClass && waitInputPressClass && waitInputReleaseClass && factoryWaitInputPress && factoryWaitInputRelease && factoryWaitTargetData && factoryWaitInputPressWithState;
+    }
+
+    void* ProcessEventHook(UObject* object, UFunction* function, void* params) {
+        ResolveHookTargets();
+
+
+
 
         if (function == onAllMontagesEndedFunc) {
             if (object->IsA(AOrionCharHero::StaticClass()) &&
@@ -1967,66 +2524,17 @@ namespace Hooking {
         }
 
 
-        static UFunction* internalServerTryActiveAbilityFunction = nullptr;
-        static UFunction* internalServerTryActiveAbilityFunctionWithEventData = nullptr;
-        static UFunction* serverSetReplicatedTargetDataFunction = nullptr;
-        static UFunction* serverSetInputPressedFunc = nullptr;
-        static UFunction* serverSetInputReleasedFunc = nullptr;
-        static UFunction* serverSetReplicatedEventFunc = nullptr;
 
-        static UClass* waitTargetDataClass = nullptr;
-        static UClass* waitInputPressClass = nullptr;
-        static UClass* waitInputReleaseClass = nullptr;
 
-        if (!internalServerTryActiveAbilityFunction)
-            internalServerTryActiveAbilityFunction = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerTryActivateAbility");
 
-        if (!internalServerTryActiveAbilityFunctionWithEventData)
-            internalServerTryActiveAbilityFunctionWithEventData = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerTryActivateAbilityWithEventData");
 
-        if (!serverSetReplicatedTargetDataFunction)
-            serverSetReplicatedTargetDataFunction = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerSetReplicatedTargetData");
 
-        if (!serverSetInputPressedFunc)
-            serverSetInputPressedFunc = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerSetInputPressed");
 
-        if (!serverSetInputReleasedFunc)
-            serverSetInputReleasedFunc = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerSetInputReleased");
 
-        if (!serverSetReplicatedEventFunc)
-            serverSetReplicatedEventFunc = UObject::FindObject<UFunction>(
-                "Function GameplayAbilities.AbilitySystemComponent.ServerSetReplicatedEvent");
 
-        if (!waitTargetDataClass)
-            waitTargetDataClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitTargetData");
-        if (!waitInputPressClass)
-            waitInputPressClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitInputPress");
-        if (!waitInputReleaseClass)
-            waitInputReleaseClass = UObject::FindClass("Class GameplayAbilities.AbilityTask_WaitInputRelease");
 
         {
-            static UFunction* factoryWaitInputPress = nullptr;
-            static UFunction* factoryWaitInputRelease = nullptr;
-            static UFunction* factoryWaitTargetData = nullptr;
-            static UFunction* factoryWaitInputPressWithState = nullptr;
 
-            if (!factoryWaitInputPress)
-                factoryWaitInputPress = UObject::FindObject<UFunction>(
-                    "Function GameplayAbilities.AbilityTask_WaitInputPress.WaitInputPress");
-            if (!factoryWaitInputRelease)
-                factoryWaitInputRelease = UObject::FindObject<UFunction>(
-                    "Function GameplayAbilities.AbilityTask_WaitInputRelease.WaitInputRelease");
-            if (!factoryWaitTargetData)
-                factoryWaitTargetData = UObject::FindObject<UFunction>(
-                    "Function GameplayAbilities.AbilityTask_WaitTargetData.WaitTargetData");
-            if (!factoryWaitInputPressWithState)
-                factoryWaitInputPressWithState = UObject::FindObject<UFunction>(
-                    "Function OrionGame.OrionAbilityTask_WaitInputPress_WithState.WaitInputPress_WithState");
 
             if (function == factoryWaitInputPress) {
                 void* ret = reinterpret_cast<void* (__thiscall*)(UObject*, UFunction*, void*)>(origProcessEvent)(object, function, params);
@@ -3049,10 +3557,115 @@ namespace Hooking {
 
     static volatile int s_vehCatchCount = 0;
 
+    // ---- Stall sampler (diagnostic) -------------------------------------------------------------
+    // While one tick runs for >250 ms, a watchdog thread briefly suspends the game thread, copies the top of its
+    // stack, and logs which of our source lines are on it. Output: [STALL-SAMPLE] lines in the server console log.
+    static volatile ULONGLONG g_tickBeginMs = 0;
+    static volatile DWORD g_gameTid = 0;
+
+    static bool SamplerCopyStack(uint64_t* dst, uint64_t rsp) {
+        __try { memcpy(dst, reinterpret_cast<void*>(rsp), 512 * sizeof(uint64_t)); return true; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+
+    static DWORD WINAPI StallSamplerThread(LPVOID) {
+        HMODULE hSelf = nullptr;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&StallSamplerThread), &hSelf);
+        char dllPath[MAX_PATH] = {0};
+        GetModuleFileNameA(hSelf, dllPath, MAX_PATH);
+        MODULEINFO mi{};
+        GetModuleInformation(GetCurrentProcess(), hSelf, &mi, sizeof(mi));
+        const uintptr_t base = reinterpret_cast<uintptr_t>(hSelf);
+        const uintptr_t endAddr = base + mi.SizeOfImage;
+
+        HANDLE proc = GetCurrentProcess();
+        SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+        SymInitialize(proc, nullptr, FALSE);
+        SymLoadModuleEx(proc, nullptr, dllPath, "Server", base, mi.SizeOfImage, nullptr, 0);
+
+        int samplesThisStall = 0;
+        ULONGLONG lastBegin = 0;
+        for (;;) {
+            Sleep(60);
+            const ULONGLONG begin = g_tickBeginMs;
+            const DWORD tid = g_gameTid;
+            if (!begin || !tid) continue;
+            const ULONGLONG now = GetTickCount64();
+            if (begin != lastBegin) { lastBegin = begin; samplesThisStall = 0; }
+            if (now - begin < 250 || now - begin > 20000 || samplesThisStall >= 6) continue;
+
+            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+            if (!th) continue;
+            uint64_t stackCopy[512];
+            size_t copied = 0;
+            uint64_t rip = 0;
+            if (SuspendThread(th) != (DWORD)-1) {
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+                if (GetThreadContext(th, &ctx)) {
+                    rip = ctx.Rip;
+                    copied = SamplerCopyStack(stackCopy, ctx.Rsp) ? 512 : 0;
+                }
+                ResumeThread(th);
+            }
+            CloseHandle(th);
+            if (!rip) continue;
+            samplesThisStall++;
+
+            std::ostringstream out;
+            out << "[STALL-SAMPLE] +" << (now - begin) << "ms";
+            HMODULE ripMod = nullptr;
+            char ripName[MAX_PATH] = {0};
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCSTR>(rip), &ripMod) && ripMod)
+                GetModuleFileNameA(ripMod, ripName, MAX_PATH);
+            const char* ripShort = strrchr(ripName, '\\');
+            out << " top=" << (ripShort ? ripShort + 1 : ripName) << "+0x" << std::hex << (rip - reinterpret_cast<uintptr_t>(ripMod)) << std::dec;
+            int shown = 0;
+            for (size_t i = 0; i < copied && shown < 6; i++) {
+                const uint64_t v = stackCopy[i];
+                if (v < base || v >= endAddr) continue;
+                IMAGEHLP_LINE64 line{}; line.SizeOfStruct = sizeof(line);
+                DWORD disp = 0;
+                if (SymGetLineFromAddr64(proc, v - 1, &disp, &line)) {
+                    const char* f = strrchr(line.FileName, '\\');
+                    const std::string fn = f ? f + 1 : line.FileName;
+                    // Skip SDK/STL helper frames (GetFullName, string building, ...) so the actual caller shows.
+                    if (fn.size() > 13 && fn.compare(fn.size() - 13, 13, "_functions.cpp") == 0) continue;
+                    if (fn == "Basic.hpp" || fn == "UnrealContainers.h" || fn == "xstring" || fn == "new_scalar.cpp"
+                        || fn == "xmemory" || fn == "vector" || fn == "xutility" || fn == "string") continue;
+                    out << " | " << fn << ":" << line.LineNumber;
+                } else {
+                    out << " | Server+0x" << std::hex << (v - base) << std::dec;
+                }
+                shown++;
+            }
+            std::cout << out.str() << std::endl;
+        }
+        return 0;
+    }
+
+    static double s_lastPreMs = 0.0, s_lastEngMs = 0.0;
+    static double QpcMs() {
+        static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+        LARGE_INTEGER c; QueryPerformanceCounter(&c);
+        return 1000.0 * (double)c.QuadPart / (double)f.QuadPart;
+    }
+
     int GameEngineTickHook(UGameEngine* gameengine, float deltatime, char a3) {
+        const double tickStartMs = QpcMs();
+        g_gameTid = GetCurrentThreadId();
+        g_tickBeginMs = GetTickCount64();
+        {
+            static bool s_samplerStarted = false;
+            if (!s_samplerStarted) { s_samplerStarted = true; CreateThread(nullptr, 0, StallSamplerThread, nullptr, 0, nullptr); }
+        }
 
         if (deltatime > 0.2f) {
-            std::cout << "[SERVER-HITCH] " << ServerTimeStamp() << " Tick " << deltatime << " s" << std::endl;
+            // deltatime is the previous frame; s_last* are that frame's split: our hook code vs the engine tick.
+            std::cout << "[SERVER-HITCH] " << ServerTimeStamp() << " Tick " << deltatime << " s"
+                      << " (prev frame: hook " << (int)s_lastPreMs << " ms, engine " << (int)s_lastEngMs << " ms)" << std::endl;
         }
 
         if (s_vehCatchCount > 0) {
@@ -3226,7 +3839,82 @@ namespace Hooking {
         static bool waitingForLanes = false;
         static float laneTimer = 0.0f;
 
-        if (GetAsyncKeyState(VK_F1) && !didTheFunny) {
+        enum class AutoPhase { WaitPlayers, Settle, WaitLanes, Countdown, Done };
+        static AutoPhase autoPhase = AutoPhase::WaitPlayers;
+        static float autoTimer = 0.0f;
+        static float autoLogTimer = 0.0f;
+        static const float AUTO_SETTLE_SEC = 10.0f;
+        bool autoFill = false;
+        bool autoStart = false;
+
+        if (ServerConfig::AutoStartEnabled && mapInit && autoPhase != AutoPhase::Done) {
+            autoTimer += deltatime;
+
+            if (autoPhase == AutoPhase::WaitPlayers) {
+                int players = 0;
+                if (UNetDriver* driver = Networking::GetNetDriver()) {
+                    for (int i = 0; i < driver->ClientConnections.Count(); i++) {
+                        UNetConnection* conn = driver->ClientConnections[i];
+                        if (conn && conn->PlayerController) players++;
+                    }
+                }
+
+                const bool enough = players >= ServerConfig::AutoStartMinPlayers;
+                const bool timedOut = ServerConfig::AutoStartMaxWaitSec > 0
+                                   && autoTimer >= ServerConfig::AutoStartMaxWaitSec;
+
+                autoLogTimer += deltatime;
+                if (enough || timedOut) {
+                    std::cout << "[AUTO] " << (enough ? "Enough players" : "Max wait reached")
+                              << " (" << players << "/" << ServerConfig::AutoStartMinPlayers
+                              << ") - continuing in " << AUTO_SETTLE_SEC << " s" << std::endl;
+                    autoPhase = AutoPhase::Settle;
+                    autoTimer = 0.0f;
+                }
+                else if (autoLogTimer >= 30.0f) {
+                    autoLogTimer = 0.0f;
+                    std::cout << "[AUTO] Waiting for players (" << players << "/"
+                              << ServerConfig::AutoStartMinPlayers << ")" << std::endl;
+                }
+            }
+            else if (autoPhase == AutoPhase::Settle) {
+                if (autoTimer >= AUTO_SETTLE_SEC) {
+                    if (ServerConfig::AutoFillBots) {
+                        std::cout << "[AUTO] Filling free slots with bots (same as F1)" << std::endl;
+                        autoFill = true;
+                        autoPhase = AutoPhase::WaitLanes;
+                    }
+                    else {
+                        std::cout << "[AUTO] Bot fill is off - starting in "
+                                  << ServerConfig::AutoStartDelaySec << " s" << std::endl;
+                        autoPhase = AutoPhase::Countdown;
+                    }
+                    autoTimer = 0.0f;
+                }
+            }
+            else if (autoPhase == AutoPhase::WaitLanes) {
+                if (ailogic) {
+                    std::cout << "[AUTO] Lane step done - starting in "
+                              << ServerConfig::AutoStartDelaySec << " s" << std::endl;
+                    autoPhase = AutoPhase::Countdown;
+                    autoTimer = 0.0f;
+                }
+                else if (!didTheFunny && autoTimer >= 5.0f) {
+                    std::cout << "[AUTO] Bot fill failed - retrying" << std::endl;
+                    autoFill = true;
+                    autoTimer = 0.0f;
+                }
+            }
+            else if (autoPhase == AutoPhase::Countdown) {
+                if (autoTimer >= ServerConfig::AutoStartDelaySec) {
+                    std::cout << "[AUTO] Starting match (same as F9)" << std::endl;
+                    autoStart = true;
+                    autoPhase = AutoPhase::Done;
+                }
+            }
+        }
+
+        if ((GetAsyncKeyState(VK_F1) || autoFill) && !didTheFunny) {
             didTheFunny = true;
             GBotRoles.clear();
             ShadowBots.clear();
@@ -3438,7 +4126,8 @@ namespace Hooking {
                 if (availableSlots < 0) availableSlots = 0;
                 if (availableSlots > 0) {
                     std::cout << "[HOST] Spawne " << availableSlots << " Schatten-Bots (Netzwerk-Sicher)..." << std::endl;
-                    UFunction* SetIgnoreFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.K2_SetIgnoreEnemies");
+                    UFunction* SetIgnoreFunc = nullptr;
+                    SDKUtils::FindAll("bot fill", { SDKUtils::Named("Function OrionGame.OrionAIBot.K2_SetIgnoreEnemies", SetIgnoreFunc) });
 
                     UOrionHeroData* allCardsHero = nullptr;
                     {
@@ -4437,7 +5126,7 @@ namespace Hooking {
             static bool aiCommanderTriggered = false;
 
 
-            if (GetAsyncKeyState(VK_F9) && !matchStarted) {
+            if ((GetAsyncKeyState(VK_F9) || autoStart) && !matchStarted) {
                 matchStarted = true;
                 GameLogic::StartMatch();
 
@@ -4452,6 +5141,10 @@ namespace Hooking {
                 std::cout << "[HOST] F9: Match gestartet! Automatisierungs-Protokoll laeuft an..." << std::endl;
             }
 
+            LocalCheats::Tick(deltatime, matchStarted);
+            StatsProbe::Tick(deltatime, matchStarted);
+            StatsFeed::Tick(deltatime, matchStarted);
+
             if (matchStarted) {
                 automationTimer += deltatime;
 
@@ -4465,13 +5158,18 @@ namespace Hooking {
                         skyTickTimer = 0.0f;
                     static UFunction* setLocFunc = nullptr;
                     static UFunction* setCollisionFunc = nullptr;
-                    static UFunction* setDamagedFunc = nullptr;
                     static UFunction* setHiddenFunc = nullptr;
 
-                    if (!setLocFunc) setLocFunc = UObject::FindObject<UFunction>("Function Engine.Actor.K2_SetActorLocation");
-                    if (!setCollisionFunc) setCollisionFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetActorEnableCollision");
-                    if (!setDamagedFunc) setDamagedFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetCanBeDamaged");
-                    if (!setHiddenFunc) setHiddenFunc = UObject::FindObject<UFunction>("Function Engine.Actor.SetActorHiddenInGame");
+                    // Look these up once only; repeating a failed lookup every 0.25 s stalled the server.
+                    // (Engine.Actor.SetCanBeDamaged is not used: it does not exist in this engine version.)
+                    static bool shadowFuncsLookedUp = false;
+                    if (!shadowFuncsLookedUp) {
+                        shadowFuncsLookedUp = true;
+                        SDKUtils::FindAll("shadow bots", {
+                            SDKUtils::Named("Function Engine.Actor.K2_SetActorLocation", setLocFunc),
+                            SDKUtils::Named("Function Engine.Actor.SetActorEnableCollision", setCollisionFunc),
+                            SDKUtils::Named("Function Engine.Actor.SetActorHiddenInGame", setHiddenFunc) });
+                    }
 
                     int shadowIndex = 0;
                     for (AOrionAIBot* SBot : ShadowBots) {
@@ -4494,7 +5192,6 @@ namespace Hooking {
 
                                 bool bFalse = false;
                                 bool bTrue = true;
-                                if (setDamagedFunc) CurrentPawn->ProcessEvent(setDamagedFunc, &bFalse);
                                 if (setCollisionFunc) CurrentPawn->ProcessEvent(setCollisionFunc, &bFalse);
                                 if (setHiddenFunc) CurrentPawn->ProcessEvent(setHiddenFunc, &bTrue);
                             }
@@ -4520,6 +5217,52 @@ namespace Hooking {
 
                     ServerConfig::LoadFromFile();
 
+                    UFunction* fnConvName = nullptr;
+                    UFunction* fnEvalCurve = nullptr;
+                    UClass* CommanderClass = nullptr;
+                    UClass* PlaybookClass = nullptr;
+                    SDKUtils::FindAll("bot code", {
+                        SDKUtils::Named("Function OrionGame.OrionChar.GetHealth", getHealthFunc),
+                        SDKUtils::Named("Function OrionGame.OrionChar.GetMaxHealth", getMaxHealthFunc),
+                        SDKUtils::Named("Function OrionGame.OrionAIBot.IsSafeToRecall", IsSafeToRecallFunc),
+                        SDKUtils::Named("Function OrionGame.OrionAIBot.PlaceWard", PlaceWardFunc),
+                        SDKUtils::Named("Function AIModule.AIController.StopMovement", StopMovementFunc),
+                        SDKUtils::Named("Function OrionGame.OrionAIBot.K2_IsSafeToApproachOffensiveLaneGoal", IsSafeFunc),
+                        SDKUtils::Named("Function AIModule.AIController.MoveToActor", MoveFunc),
+                        SDKUtils::Named("Function Engine.Controller.StopMovement", MeleeLockbreakStopFn),
+                        SDKUtils::Named("Function OrionGame.BotObjective_WholeLane.AttackTower", AttackTowerFunc),
+                        SDKUtils::Named("Function OrionGame.BotObjective_WholeLane.DefendTower", DefendTowerFunc),
+                        SDKUtils::Named("Function OrionGame.BotObjective_AttackJungleCamp.ClearCamp", ClearCampFunc),
+                        SDKUtils::Named("Function OrionGame.BotObjective_AttackJungleCamp.GroupAttackCamp", GroupAttackCampFunc),
+                        SDKUtils::Named("Function OrionGame.BotObjective_WholeLane.TowerObjective", TowerObjectiveFunc),
+                        SDKUtils::Named("BotObjective_Recall Default__BotObjective_Recall", RecallCDO),
+                        SDKUtils::Named("Function OrionGame.BotObjective_Recall.GoldRecall", GoldRecallFunc),
+                        SDKUtils::Named("Function OrionGame.OrionAIBot.K2_IsInsideTurret", IsInsideTurretFunc),
+                        SDKUtils::Named("BotObjective_WholeLane Default__BotObjective_WholeLane", WholeLaneCDO),
+                        SDKUtils::Named("BotObjective_AttackJungleCamp Default__BotObjective_AttackJungleCamp", JungleCampCDO),
+                        SDKUtils::Named("BotObjective_Gank Default__BotObjective_Gank", GankCDO),
+                        SDKUtils::Named("Function OrionGame.BotObjective_Gank.Gank", GankFunc),
+                        SDKUtils::Named("Function OrionGame.OrionAIBot.K2_GetEnemyCharacter", GetEnemyCharacterFunc),
+                        SDKUtils::Named("BehaviorTree BT_AttackTower.BT_AttackTower", BT_AttackTower),
+                        SDKUtils::Named("BehaviorTree BT_DefendTower.BT_DefendTower", BT_DefendTower),
+                        SDKUtils::Named("BehaviorTree BT_AttackObjective.BT_AttackObjective", BT_AttackObjective),
+                        SDKUtils::Named("BehaviorTree BT_GoToObjective.BT_GoToObjective", BT_GoToObjective),
+                        SDKUtils::Named("BehaviorTree BT_Recall.BT_Recall", BT_Recall),
+                        SDKUtils::NamedClass("Class OrionGame.BotObjective_WholeLane", WLClass),
+                        SDKUtils::NamedClass("Class OrionGame.BotObjective_AttackJungleCamp", JCClass),
+                        SDKUtils::NamedClass("Class OrionGame.BotObjective_Recall", RCClass),
+                        SDKUtils::NamedClass("Class OrionGame.BotObjective_Gank", GKClass),
+                        SDKUtils::NamedClass("Class OrionGame.BotObjective", BOClass),
+                        SDKUtils::Named("EnvQuery EQS_WeightedEnemyHero.EQS_WeightedEnemyHero", HeroFocusQuery),
+                        SDKUtils::Named("EnvQuery EQS_EnemySelection_Dragon.EQS_EnemySelection_Dragon", DragonFocusQuery),
+                        SDKUtils::Named("EnvQuery EQS_EnemiesInsideTurret.EQS_EnemiesInsideTurret", InsideTurretQuery),
+                        SDKUtils::Named("EnvQuery EQS_JustMinions.EQS_JustMinions", JustMinionsQuery),
+                        SDKUtils::Named("EnvQuery EQS_TeleportLocation.EQS_TeleportLocation", RecallTeleportQuery),
+                        SDKUtils::Named("Function Engine.KismetStringLibrary.Conv_StringToName", fnConvName),
+                        SDKUtils::Named("Function Engine.DataTableFunctionLibrary.EvaluateCurveTableRow", fnEvalCurve),
+                        SDKUtils::NamedClass("Class OrionGame.OrionAICommander", CommanderClass),
+                        SDKUtils::NamedClass("Class OrionGame.BotPlaybook", PlaybookClass) });
+
 
 
                     {
@@ -4542,8 +5285,6 @@ namespace Hooking {
                                 reinterpret_cast<uintptr_t>(gameData) + 0x50);
                         }
 
-                        UFunction* fnConvName = UObject::FindObject<UFunction>("Function Engine.KismetStringLibrary.Conv_StringToName");
-                        UFunction* fnEvalCurve = UObject::FindObject<UFunction>("Function Engine.DataTableFunctionLibrary.EvaluateCurveTableRow");
                         UObject* kismetCDO = reinterpret_cast<UObject*>(SDK::UKismetStringLibrary::GetDefaultObj());
                         UObject* dataLibCDO = reinterpret_cast<UObject*>(SDK::UDataTableFunctionLibrary::GetDefaultObj());
 
@@ -4646,52 +5387,16 @@ namespace Hooking {
 
 
 
-                if (!getHealthFunc) getHealthFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionChar.GetHealth");
-                if (!getMaxHealthFunc) getMaxHealthFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionChar.GetMaxHealth");
-                if (!IsSafeToRecallFunc) IsSafeToRecallFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.IsSafeToRecall");
-                if (!PlaceWardFunc) PlaceWardFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.PlaceWard");
-                if (!StopMovementFunc) StopMovementFunc = UObject::FindObject<UFunction>("Function AIModule.AIController.StopMovement");
-                if (!IsSafeFunc) IsSafeFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.K2_IsSafeToApproachOffensiveLaneGoal");
-                if (!MoveFunc) MoveFunc = UObject::FindObject<UFunction>("Function AIModule.AIController.MoveToActor");
-                if (!MeleeLockbreakStopFn) MeleeLockbreakStopFn = UObject::FindObject<UFunction>("Function Engine.Controller.StopMovement");
-
-                if (!AttackTowerFunc) AttackTowerFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_WholeLane.AttackTower");
-                if (!DefendTowerFunc) DefendTowerFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_WholeLane.DefendTower");
-                if (!ClearCampFunc) ClearCampFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_AttackJungleCamp.ClearCamp");
-                if (!GroupAttackCampFunc) GroupAttackCampFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_AttackJungleCamp.GroupAttackCamp");
-                if (!TowerObjectiveFunc) TowerObjectiveFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_WholeLane.TowerObjective");
-                if (!RecallCDO) RecallCDO = UObject::FindObject<UObject>("BotObjective_Recall Default__BotObjective_Recall");
-                if (!GoldRecallFunc) GoldRecallFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_Recall.GoldRecall");
-                if (!IsInsideTurretFunc) IsInsideTurretFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.K2_IsInsideTurret");
-
-                if (!WholeLaneCDO) WholeLaneCDO = UObject::FindObject<UObject>("BotObjective_WholeLane Default__BotObjective_WholeLane");
-                if (!JungleCampCDO) JungleCampCDO = UObject::FindObject<UObject>("BotObjective_AttackJungleCamp Default__BotObjective_AttackJungleCamp");
-                if (!GankCDO) GankCDO = UObject::FindObject<UObject>("BotObjective_Gank Default__BotObjective_Gank");
-                if (!GankFunc) GankFunc = UObject::FindObject<UFunction>("Function OrionGame.BotObjective_Gank.Gank");
-                if (!GetEnemyCharacterFunc) GetEnemyCharacterFunc = UObject::FindObject<UFunction>("Function OrionGame.OrionAIBot.K2_GetEnemyCharacter");
 
 
-                if (!HeroFocusQuery) {
-                    HeroFocusQuery = UObject::FindObject<UObject>("EnvQuery EQS_WeightedEnemyHero.EQS_WeightedEnemyHero");
-                    if (HeroFocusQuery) std::cout << "[EQS] HeroFocusQuery gefunden!" << std::endl;
-                }
-                if (!DragonFocusQuery) {
-                    DragonFocusQuery = UObject::FindObject<UObject>("EnvQuery EQS_EnemySelection_Dragon.EQS_EnemySelection_Dragon");
-                    if (DragonFocusQuery) std::cout << "[EQS] DragonFocusQuery gefunden!" << std::endl;
-                }
-                if (!InsideTurretQuery) {
-                    InsideTurretQuery = UObject::FindObject<UObject>("EnvQuery EQS_EnemiesInsideTurret.EQS_EnemiesInsideTurret");
-                    if (InsideTurretQuery) std::cout << "[EQS] InsideTurretQuery gefunden!" << std::endl;
-                }
-                if (!JustMinionsQuery) {
-                    JustMinionsQuery = UObject::FindObject<UObject>("EnvQuery EQS_JustMinions.EQS_JustMinions");
-                    if (JustMinionsQuery) std::cout << "[EQS] JustMinionsQuery gefunden!" << std::endl;
-                }
 
-                if (!RecallTeleportQuery) {
-                    RecallTeleportQuery = UObject::FindObject<UObject>("EnvQuery EQS_TeleportLocation.EQS_TeleportLocation");
-                    if (RecallTeleportQuery) std::cout << "[EQS] RecallTeleportQuery gefunden!" << std::endl;
-                }
+
+                if (HeroFocusQuery) std::cout << "[EQS] HeroFocusQuery gefunden!" << std::endl;
+                if (DragonFocusQuery) std::cout << "[EQS] DragonFocusQuery gefunden!" << std::endl;
+                if (InsideTurretQuery) std::cout << "[EQS] InsideTurretQuery gefunden!" << std::endl;
+                if (JustMinionsQuery) std::cout << "[EQS] JustMinionsQuery gefunden!" << std::endl;
+
+                if (RecallTeleportQuery) std::cout << "[EQS] RecallTeleportQuery gefunden!" << std::endl;
 
                 if (!StaticConstructObject) {
                     HMODULE hExe = GetModuleHandleA(NULL);
@@ -4703,7 +5408,6 @@ namespace Hooking {
                 }
 
                 if (!CommanderObj) {
-                    UClass* CommanderClass = UObject::FindClass("Class OrionGame.OrionAICommander");
                     if (CommanderClass) {
                         for (int32_t i = 0; i < UObject::GObjects->Num(); ++i) {
                             UObject* Obj = UObject::GObjects->GetByIndex(i);
@@ -4718,7 +5422,6 @@ namespace Hooking {
                 if (CommanderObj) {
                     std::cout << "[INIT] CommanderObj=" << CommanderObj->GetFullName() << std::endl;
 
-                    UClass* PlaybookClass = UObject::FindClass("Class OrionGame.BotPlaybook");
                     if (PlaybookClass && StaticConstructObject) {
                         uint32_t* classFlags = reinterpret_cast<uint32_t*>(
                             reinterpret_cast<uintptr_t>(PlaybookClass) + 0xB4);
@@ -4776,16 +5479,6 @@ namespace Hooking {
                     std::cout << "[INIT] CommanderObj=NULL!" << std::endl;
                 }
 
-                if (!BT_AttackTower) BT_AttackTower = UObject::FindObject<UObject>("BehaviorTree BT_AttackTower.BT_AttackTower");
-                if (!BT_DefendTower) BT_DefendTower = UObject::FindObject<UObject>("BehaviorTree BT_DefendTower.BT_DefendTower");
-                if (!BT_AttackObjective) BT_AttackObjective = UObject::FindObject<UObject>("BehaviorTree BT_AttackObjective.BT_AttackObjective");
-                if (!BT_GoToObjective) BT_GoToObjective = UObject::FindObject<UObject>("BehaviorTree BT_GoToObjective.BT_GoToObjective");
-                if (!BT_Recall) BT_Recall = UObject::FindObject<UObject>("BehaviorTree BT_Recall.BT_Recall");
-                if (!WLClass) WLClass = UObject::FindClass("Class OrionGame.BotObjective_WholeLane");
-                if (!JCClass) JCClass = UObject::FindClass("Class OrionGame.BotObjective_AttackJungleCamp");
-                if (!RCClass) RCClass = UObject::FindClass("Class OrionGame.BotObjective_Recall");
-                if (!GKClass) GKClass = UObject::FindClass("Class OrionGame.BotObjective_Gank");
-                if (!BOClass) BOClass = UObject::FindClass("Class OrionGame.BotObjective");
 
                 }
             }
@@ -14553,7 +15246,12 @@ else if (bIsJungler) {
 
 
 
-        return SafeOrigGameEngineTick(origGameEngineTick, gameengine, deltatime, a3, currentTick, ShadowBots.size());
+        const double tickPreEndMs = QpcMs();
+        const int tickRet = SafeOrigGameEngineTick(origGameEngineTick, gameengine, deltatime, a3, currentTick, ShadowBots.size());
+        s_lastPreMs = tickPreEndMs - tickStartMs;
+        s_lastEngMs = QpcMs() - tickPreEndMs;
+        g_tickBeginMs = 0;
+        return tickRet;
     }
 
     void* origApproveLogin = nullptr;
@@ -15049,6 +15747,17 @@ void InitConsole() {
     FILE* fc = nullptr;
     freopen_s(&fc, "CONOUT$", "w", stdout);
 
+    if (strstr(GetCommandLineA(), "-nullrhi")) {
+        HANDLE conIn = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, 0, nullptr);
+        if (conIn != INVALID_HANDLE_VALUE) {
+            DWORD mode = 0;
+            if (GetConsoleMode(conIn, &mode))
+                SetConsoleMode(conIn, (mode & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS);
+            CloseHandle(conIn);
+        }
+    }
+
     char logPath[MAX_PATH] = { 0 };
     HMODULE hSelf = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -15119,10 +15828,8 @@ void Main() {
     Hooking::InitHooking();
 
 
-    Sleep(1 * 1000 * 1000 * 1000);
-
     while (true) {
-
+        Sleep(INFINITE);
     }
 }
 

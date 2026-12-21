@@ -15,6 +15,17 @@ REM ===========================================================================
 set "CONFIG=%~dp0config.json"
 set "CLIENTEXE=OrionClient-Win64-Shipping.exe"
 
+REM  "client_launcher.bat quick" (used by rematch.bat): keeps username, server, team
+REM  and role from config.json, asks only hero and skin, writes config.json and
+REM  does NOT start the client (rematch.bat starts it once the server is ready).
+REM  NOLAUNCH stays set even if quick mode falls back to the full setup.
+set "QUICK="
+set "NOLAUNCH="
+if /i "%~1"=="quick" (
+    set "QUICK=1"
+    set "NOLAUNCH=1"
+)
+
 echo ============================================================
 echo            PROJECT MONOLITH  -  CLIENT LAUNCHER
 echo ============================================================
@@ -26,6 +37,8 @@ echo   - External IP: IPv4 like 26.123.45.67  (port :7777 auto-added).
 echo ============================================================
 echo.
 
+if defined QUICK goto quickSetup
+:fullSetup
 REM ---------------------------------------------------------------------------
 REM  1) USERNAME  (robust JSON read - no pipe, LiteralPath, errors silenced)
 REM ---------------------------------------------------------------------------
@@ -112,6 +125,37 @@ set "IP=!EH!:!EP!"
 :ipOK
 echo  -^> IP: !IP!
 echo.
+goto heroSection
+
+REM ---------------------------------------------------------------------------
+REM  QUICK MODE: take username, IP, team and role from the current config.json
+REM ---------------------------------------------------------------------------
+:quickSetup
+set "Q_ip=" & set "Q_displayname=" & set "Q_team=" & set "Q_role="
+if exist "%CONFIG%" (
+    for /f "usebackq tokens=1,* delims==" %%a in (`powershell -NoProfile -Command "try{$c=ConvertFrom-Json (Get-Content -Raw -LiteralPath '%CONFIG%'); 'ip=' + $c.ip; 'displayname=' + $c.displayname; 'team=' + $c.team; 'role=' + $c.role}catch{}" 2^>nul ^<nul`) do set "Q_%%a=%%b"
+)
+if not defined Q_ip goto quickFail
+if not defined Q_displayname goto quickFail
+if not defined Q_team goto quickFail
+set "IP=!Q_ip!"
+set "NAME=!Q_displayname!"
+set "TEAM=!Q_team!"
+set "TEAMLBL=BLUE"
+if "!TEAM!"=="2" set "TEAMLBL=RED"
+set "ROLEPART="
+if defined Q_role set "ROLEPART=, "role": "!Q_role!""
+echo  QUICK RESTART - keeping from config.json:
+echo    Username: !NAME!   Server: !IP!   Team: !TEAMLBL!   Role: !Q_role!
+echo.
+goto heroSection
+:quickFail
+echo  config.json is missing or incomplete, so the full setup runs instead.
+echo.
+set "QUICK="
+goto fullSetup
+
+:heroSection
 
 REM ---------------------------------------------------------------------------
 REM  3) HERO  (clear name shown, console name written to config.json)
@@ -213,6 +257,7 @@ set "SKLBL=!SKVAL!"
 :skinOK
 echo  -^> Skin: !SKLBL!
 echo.
+if defined QUICK goto writeConfig
 
 REM ---------------------------------------------------------------------------
 REM  5) ROLE  (default = no role key = hero-based auto-detect)
@@ -276,6 +321,7 @@ echo.
 REM ---------------------------------------------------------------------------
 REM  WRITE config.json
 REM ---------------------------------------------------------------------------
+:writeConfig
 > "%CONFIG%" echo {"ip": "!IP!", "displayname": "!NAME!", "hero": "!HCONSOLE!", "team": "!TEAM!"!ROLEPART!!SKINPART!}
 
 echo ============================================================
@@ -284,6 +330,11 @@ type "%CONFIG%"
 echo.
 echo ============================================================
 echo.
+
+if defined NOLAUNCH (
+    endlocal
+    exit /b 0
+)
 
 if not exist "%~dp0%CLIENTEXE%" (
     echo WARNING: %CLIENTEXE% not found in this folder.
