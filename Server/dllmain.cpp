@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <set>
 #include <vector>
 #include <cmath>
@@ -4211,21 +4212,7 @@ namespace Hooking {
 
                     UOrionHeroData* hero = reinterpret_cast<UOrionHeroData*>(Obj);
 
-                    static const std::vector<std::string> excludedFromRealBotSpawn = {
-                        "WarDrum",
-                        "Steel",
-                        "Femme", "FallenAngel", "Wukong",
-                    };
-                    bool excludedReal = false;
-                    for (const auto& exName : excludedFromRealBotSpawn) {
-                        if (Name.find(exName) != std::string::npos) {
-                            excludedReal = true;
-                            break;
-                        }
-                    }
-                    if (!excludedReal) {
-                        RoleBuckets[GetRoleForHero(Name)].push_back(hero);
-                    }
+                    RoleBuckets[GetRoleForHero(Name)].push_back(hero);
                     AllValidHeroes.push_back(hero);
                 }
 
@@ -4307,6 +4294,7 @@ namespace Hooking {
                     { EOrionTeam::TeamRed,  0, "Medic" },
                 };
 
+                std::unordered_set<UOrionHeroData*> RealBotHeroes;
                 auto SpawnBotForRole = [&](EOrionTeam team, int roleIndex, EAIBotDifficulty difficulty) {
                     UOrionHeroData* heroData = nullptr;
                     const std::string (&picks)[5] = team == EOrionTeam::TeamBlue ? ServerConfig::BlueTeamHeroes : ServerConfig::RedTeamHeroes;
@@ -4314,7 +4302,7 @@ namespace Hooking {
                         return h && !pick.empty() && reinterpret_cast<UObject*>(h)->GetName() == "HeroData_" + pick;
                     };
                     if (!picks[roleIndex].empty()) {
-                        for (const auto& bucket : RoleBuckets) {    // holds only heroes that work as bots
+                        for (const auto& bucket : RoleBuckets) {
                             for (UOrionHeroData* h : bucket) if (isPick(h, picks[roleIndex])) heroData = h;
                         }
                         std::cout << "[HEROES] team=" << static_cast<int>(team) << " role=" << roleIndex << " " << picks[roleIndex]
@@ -4350,6 +4338,7 @@ namespace Hooking {
                     AOrionAIBot* botController = reinterpret_cast<AOrionAIBot * (*)(UOrionAISystem*, UOrionHeroData*, EOrionTeam, EAIBotDifficulty, FVector, FRotator)>(Globals::ModuleBase + 0x496DB0)(AISystem, heroData, team, difficulty, FVector(), FRotator());
 
                     GameLogic::AddBotControllerToTeam(botController, team);
+                    RealBotHeroes.insert(heroData);
 
                     if (AISystem->BotControllers.NumElements < maxSafeBots) {
                         AISystem->BotControllers.Data[AISystem->BotControllers.NumElements] = botController;
@@ -4406,7 +4395,7 @@ namespace Hooking {
                         };
                         if (allAssetsDeck) {
                             for (UOrionHeroData* h : AllValidHeroes) {
-                                if (!IsValidUE4Object(h)) continue;
+                                if (!IsValidUE4Object(h) || RealBotHeroes.count(h)) continue;   // a real bot keeps its own deck
                                 std::string hn = reinterpret_cast<UObject*>(h)->GetFullName();
                                 for (const auto& ex : shadowOnlyHeroNames) {
                                     if (hn.find(ex) != std::string::npos) { allCardsHero = h; break; }

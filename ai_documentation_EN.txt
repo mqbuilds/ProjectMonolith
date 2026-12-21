@@ -1528,17 +1528,6 @@ maps to behavior tweaks (HorizontalAngleDeviation, recall thresholds, etc.).
 The CurveTable buff patch (Layer 3 above) is orthogonal to this — buffs are
 selected by Friendship-to-Human, difficulty stage by spawn parameter.
 
-Hero Exclusion from Real-Bot Spawn (F1)
-F1 supports an exclusion list to prevent specific heroes from being chosen
-as Real-Bot heroes (they remain available as Shadow-Bot donors for the
-Frankenstein-Deck system). Default excluded:
-  WarDrum (Narbash, Support)
-  Steel   (Steel, Support)
-  Femme   (Countess, Carry)
-The filter applies to RoleBuckets[] (real-bot pool) but leaves
-AllValidHeroes (shadow-bot pool) untouched. Easily extensible by editing
-the static excludedFromRealBotSpawn vector in F1.
-
 Diagnostic Loggers (gated at F4_LOG_LEVEL >= 2)
 All buff-system diagnostic output is wrapped in #if F4_LOG_LEVEL >= 2
 blocks for clean production logs. The patch action itself runs on any log
