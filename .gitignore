@@ -19,10 +19,16 @@
 !/rematch.bat
 !/deckbuilder.bat
 
+!/.github/
+
 !/tools/
 /tools/*
 !/tools/fetch_sdk.ps1
 !/tools/build.ps1
+!/tools/package.ps1
+!/tools/test_package.ps1
+!/tools/release_notes.py
+!/tools/test_release_notes.py
 !/tools/ORIGIN.md
 
 !/Server/

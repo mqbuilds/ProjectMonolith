@@ -1,0 +1,67 @@
+# Builds the DLLs on every pull request. A pushed tag (v0.1.0, ...) also makes a draft release with the zip,
+# SHA256SUMS.txt, the commit it was built from, a build attestation (gh attestation verify) and the pull
+# requests merged since the previous release, grouped by type. Edit the draft if needed, then press Publish.
+name: Build and release
+
+on:
+  pull_request:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the packaging
+        shell: pwsh
+        run: ./tools/test_package.ps1
+      - name: Test the release notes
+        run: python -m unittest discover -s tools -p "test_*.py"
+      - name: Build (fetches the SDK at its pinned commit and checks its checksum)
+        shell: pwsh
+        run: ./tools/build.ps1
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
+        run: ./tools/package.ps1 -Version $env:VERSION -Commit $env:GITHUB_SHA
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Check the checksums
+        run: cd dist && sha256sum --check --ignore-missing SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.zip
+      - name: Make the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" -q .body \
+            | python3 tools/release_notes.py > changes.md
+          { cat changes.md; echo; cat dist/RELEASE_NOTES.md; } > notes.md
+          gh release create "$TAG" "dist/ProjectMonolith-$TAG.zip" dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md --draft --verify-tag
