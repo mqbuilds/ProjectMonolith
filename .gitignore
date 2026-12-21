@@ -30,6 +30,7 @@
 !/Server/ORIGIN.md
 !/Server/dllmain.cpp
 !/Server/dllmain.h
+!/Server/BotCaptain.h
 !/Server/framework.h
 !/Server/pch.cpp
 !/Server/pch.h

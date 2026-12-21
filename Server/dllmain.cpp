@@ -36,6 +36,7 @@
 #include <execution>
 
 #include "json/json.h"
+#include "BotCaptain.h"
 
 namespace Hooking {
     extern volatile long long g_diagTickCounter;
@@ -69,6 +70,7 @@ namespace ServerConfig {
     int   StatsFeedPort            = 7790;   // UDP on 127.0.0.1 only; 0 = off
     bool  BotOrdersEnabled         = true;   // bots follow their teammates' team messages
     int   BotOrderSeconds          = 30;
+    int   BotCaptain               = 0;      // gives a team's bots orders: 0 = off, 1 = teams without players, 2 = red, 3 = blue
     int   BotOrdersPort            = 0;      // also take orders as JSON over UDP, 127.0.0.1 only; 0 = off
 
     inline SDK::EAIBotDifficulty ParseDifficulty(const std::string& s) {
@@ -152,6 +154,7 @@ namespace ServerConfig {
         readInt   ("stats_feed_port",                StatsFeedPort,            0, 65535);
         readBool  ("bot_orders_enabled",             BotOrdersEnabled);
         readInt   ("bot_order_seconds",              BotOrderSeconds,          5, 300);
+        readInt   ("bot_captain",                    BotCaptain,               0, 3);
         readInt   ("bot_orders_port",                BotOrdersPort,            0, 65535);
 
         std::cout << "[CONFIG] Loaded server.json:" << std::endl
@@ -2097,11 +2100,11 @@ namespace BotOrders {
         return Translate(event, team, order);
     }
 
-    static void Give(int team, Order order, APlayerState* issuer) {
+    void Give(int team, Order order, APlayerState* issuer, float seconds = 0.0f) {
         order.issuer = issuer;
         order.id = ++s_lastId;
-        order.until = GetTickCount64() + (order.kind == Kind::Retreat
-            ? RETREAT_MS : static_cast<ULONGLONG>(ServerConfig::BotOrderSeconds) * 1000);
+        order.until = GetTickCount64() + (seconds > 0.0f ? static_cast<ULONGLONG>(seconds * 1000.0f)
+            : order.kind == Kind::Retreat ? RETREAT_MS : static_cast<ULONGLONG>(ServerConfig::BotOrderSeconds) * 1000);
         s_orders[team] = order;
         std::cout << "[ORDER] #" << order.id << " team=" << team << " " << KindName(order.kind)
                   << " lane=" << order.lane << std::endl;
@@ -6083,6 +6086,92 @@ namespace Hooking {
 
 
                 BotOrders::PollPort();
+
+                // Orders for a team that has no player to give them.
+                static ULONGLONG s_captainNext = 0;
+                if (ServerConfig::BotOrdersEnabled && ServerConfig::BotCaptain != 0 && GetTickCount64() >= s_captainNext) {
+                    s_captainNext = GetTickCount64() + 2000;
+                    static BotCaptain::State s_captains[2];
+                    bool hasPlayer[2] = { false, false };
+                    if (auto* captainGs = Globals::GetGameState<AOrionGameState_MOBA>()) {
+                        for (int i = 0; i < captainGs->PlayerArray.Count(); i++) {
+                            APlayerState* ps = captainGs->PlayerArray[i];
+                            if (!IsValidUE4Object(ps) || ps->bIsABot) continue;
+                            const int psTeam = static_cast<int>(reinterpret_cast<AOrionPlayerState_Game*>(ps)->GetTeamNum());
+                            if (psTeam == 0 || psTeam == 1) hasPlayer[psTeam] = true;
+                        }
+                    }
+
+                    // First standing tower of each team in each lane.
+                    AOrionDamageableObjective_Base* fronts[2][3] = {};
+                    AOrionDamageableObjective_Base* cores[2] = { redCore, blueCore };
+                    int tiers[2][3] = { { 99, 99, 99 }, { 99, 99, 99 } };
+                    for (AOrionDamageableObjective_Base* t : AllTowers) {
+                        std::string name = t->GetFullName();
+                        const int towerTeam = static_cast<int>(t->TeamNum);
+                        if (name.find("Default__") != std::string::npos || towerTeam < 0 || towerTeam > 1 || t->GetHealth() <= 0.0f) continue;
+                        std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+                        if (name.find("core") != std::string::npos) continue;
+                        const auto has = [&](const char* part) { return name.find(part) != std::string::npos; };
+                        const int tier = has("outer") || has("tier1") ? 1 : has("inner") || has("tier2") ? 2
+                            : has("bluetower_") || has("redtower_") || has("tier3") ? 3 : 99;
+                        const int lane = BotOrders::PhysLane(towerTeam, has("_left_") || has("tower_0") ? 0
+                            : has("_right_") || has("tower_2") ? 2 : 1);
+                        if (tier < tiers[towerTeam][lane]) { tiers[towerTeam][lane] = tier; fronts[towerTeam][lane] = t; }
+                    }
+
+                    for (int team = 0; team < 2; team++) {
+                        if (ServerConfig::BotCaptain == 1 ? hasPlayer[team] : ServerConfig::BotCaptain != team + 2) continue;
+                        const int enemy = 1 - team;
+                        BotCaptain::View view;
+                        view.time = matchTimeB;
+                        float health = 0.0f;
+                        FVector towerLoc[3], enemyLoc[3];
+                        for (int lane = 0; lane < 3; lane++) {
+                            view.lanes[lane].enemyTier = tiers[enemy][lane];
+                            AActor* own = fronts[team][lane] ? fronts[team][lane] : cores[team];
+                            AActor* other = fronts[enemy][lane] ? fronts[enemy][lane] : cores[enemy];
+                            if (own) towerLoc[lane] = own->K2_GetActorLocation();
+                            if (other) enemyLoc[lane] = other->K2_GetActorLocation();
+                        }
+                        for (const CachedChar& cc : LiveChars) {
+                            const int charTeam = static_cast<int>(cc.team);
+                            if (cc.bIsNeutral || (charTeam != 0 && charTeam != 1)) continue;
+                            if (cc.bIsHero) {
+                                if (charTeam == enemy) view.enemiesAlive++;
+                                else {
+                                    view.alive++;
+                                    health += cc.maxHealth > 0.0f ? cc.health / cc.maxHealth : 0.0f;
+                                    if (team == 1 ? cc.loc.Y > 0.0f : cc.loc.Y < 0.0f) view.alliesForward++;   // blue base at -Y
+                                }
+                            }
+                            for (int lane = 0; lane < 3; lane++) {
+                                BotCaptain::Lane& l = view.lanes[lane];
+                                const float dx = cc.loc.X - towerLoc[lane].X, dy = cc.loc.Y - towerLoc[lane].Y;
+                                if (dx * dx + dy * dy < 12250000.0f) {
+                                    if (charTeam == team) { if (cc.bIsHero) l.alliesAtTower++; }
+                                    else if (cc.bIsHero) l.enemyHeroesAtTower++;
+                                    else l.enemyMinionsAtTower++;
+                                }
+                                if (cc.bIsHero && charTeam == team
+                                    && BotOrders::DistToSegmentSq(cc.loc, towerLoc[lane], enemyLoc[lane]) < 12250000.0f) l.alliesInLane++;
+                            }
+                        }
+                        if (view.alive > 0) view.averageHealth = health / view.alive;
+
+                        float seconds = 0.0f;
+                        if (!BotCaptain::Decide(s_captains[team], view, seconds)) continue;
+                        static const char* planNames[] = { "none", "group push", "push after fight", "defend", "retreat" };
+                        const BotCaptain::Plan plan = s_captains[team].plan;
+                        std::cout << "[CAPTAIN] team=" << team << " " << planNames[static_cast<int>(plan)]
+                                  << " alive=" << view.alive << " enemies=" << view.enemiesAlive << " t=" << (int)matchTimeB << std::endl;
+                        BotOrders::Order order;
+                        order.kind = plan == BotCaptain::Plan::Retreat ? BotOrders::Kind::Retreat
+                            : plan == BotCaptain::Plan::Defend ? BotOrders::Kind::Defend : BotOrders::Kind::Attack;
+                        order.lane = s_captains[team].lane;
+                        BotOrders::Give(team, order, nullptr, seconds);
+                    }
+                }
 
                 for (AOrionAIBot* bot : AllBots) {
                     if (bot->GetFullName().find("Default__") != std::string::npos) continue;
