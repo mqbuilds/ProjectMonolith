@@ -79,6 +79,7 @@ namespace ServerConfig {
     int   BotOrdersPort            = 0;      // also take orders as JSON over UDP, 127.0.0.1 only; 0 = off
     bool  CustomTeamMessages       = false;  // use the player's own choices in team_messages
     TeamMessages::Mapping TeamMessageActions; // those choices, empty while they are off
+    int   SurrenderInitialCooldownSec = -1;  // seconds before a team may start its first surrender vote; -1 = the game's own value
 
     inline SDK::EAIBotDifficulty ParseDifficulty(const std::string& s) {
         std::string lo; lo.reserve(s.size());
@@ -181,6 +182,7 @@ namespace ServerConfig {
         readInt   ("bot_captain",                    BotCaptain,               0, 3);
         readInt   ("bot_orders_port",                BotOrdersPort,            0, 65535);
         readBool  ("custom_team_messages",           CustomTeamMessages);
+        readInt   ("surrender_initial_cooldown_sec", SurrenderInitialCooldownSec, -1, 3600);
         TeamMessageActions.clear();
         if (CustomTeamMessages && root["team_messages"].isObject()) {
             static std::set<std::string> warned;    // this runs several times per match
@@ -211,7 +213,8 @@ namespace ServerConfig {
                   << "[CONFIG]   auto_start_min_players         = " << AutoStartMinPlayers << std::endl
                   << "[CONFIG]   auto_start_max_wait_sec        = " << AutoStartMaxWaitSec << std::endl
                   << "[CONFIG]   auto_fill_bots                 = " << (AutoFillBots ? "true" : "false") << std::endl
-                  << "[CONFIG]   auto_start_delay_sec           = " << AutoStartDelaySec << std::endl;
+                  << "[CONFIG]   auto_start_delay_sec           = " << AutoStartDelaySec << std::endl
+                  << "[CONFIG]   surrender_initial_cooldown_sec = " << SurrenderInitialCooldownSec << std::endl;
     }
 }
 
@@ -556,6 +559,32 @@ namespace EngineLogic {
 }
 
 namespace GameLogic {
+    // surrender_initial_cooldown_sec: seconds before a team may start its first surrender vote. Runs once, right after
+    // the match starts, so it comes after the game's own start values. The old values are logged to learn the defaults.
+    void ApplySurrenderCooldown() {
+        const int seconds = ServerConfig::SurrenderInitialCooldownSec;
+        if (seconds < 0) return;
+        if (AOrionGameMode_MOBA* mode = Globals::GetGameMode<AOrionGameMode_MOBA>()) {
+            std::cout << "[SURRENDER] game mode initial cooldown " << mode->SurrenderVoteInitialCooldownSeconds
+                      << " s -> " << seconds << " s" << std::endl;
+            mode->SurrenderVoteInitialCooldownSeconds = seconds;
+        }
+        AOrionGameState_MOBA* gameState = Globals::GetGameState<AOrionGameState_MOBA>();
+        if (!gameState) return;
+        for (int i = 0; i < gameState->Teams.Count(); i++) {
+            AOrionTeamInfo* team = gameState->Teams[i];
+            if (!team || static_cast<int>(team->TeamIndex) > 1) continue;   // red and blue only
+            std::cout << "[SURRENDER] team " << static_cast<int>(team->TeamIndex)
+                      << ": initial " << team->SurrenderVoteInitialCooldownSeconds
+                      << " s, remaining " << team->SurrenderVoteCooldownSecondsRemaining
+                      << " s, voters " << team->SurrenderNumberOfEligibleVoters
+                      << ", votes required " << team->SurrenderNumberOfVotesRequired
+                      << " -> " << seconds << " s" << std::endl;
+            team->SurrenderVoteInitialCooldownSeconds = seconds;
+            team->SurrenderVoteCooldownSecondsRemaining = seconds;
+        }
+    }
+
     void SetupTeams() {
         AOrionGameState_MOBA* gameState = Globals::GetGameState<AOrionGameState_MOBA>();
 
@@ -5666,6 +5695,7 @@ namespace Hooking {
             if ((GetAsyncKeyState(VK_F9) || autoStart) && !matchStarted) {
                 matchStarted = true;
                 GameLogic::StartMatch();
+                GameLogic::ApplySurrenderCooldown();
 
                 for (UOrionClientSettingsRecord* Settings : SDKUtils::GetAllObjectsOfType<UOrionClientSettingsRecord>()) {
                     if (Settings && reinterpret_cast<uintptr_t>(Settings) > 0x10000 && !IsBadReadPtr(Settings, 0x2F0)) {
