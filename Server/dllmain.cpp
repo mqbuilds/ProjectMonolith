@@ -424,6 +424,9 @@ namespace PLOffsets {
     static const uintptr_t NEW_OBJECT_START_TARGETING = 0x3F4C60;
     static const uintptr_t LOGIN = 0x672430;
     static const uintptr_t UCHANNEL_CLEANUP = 0x1DEA6A0;
+    // UChannel::Close(): sends the close bunch. Found from its "UChannel::Close: Sending CloseBunch" log line;
+    // it starts with check(OpenedLocally || ChIndex == 0) on [this+0x38] and [this+0x34].
+    static const uintptr_t UCHANNEL_CLOSE = 0x1DEB890;
     static const uintptr_t GAME_MODE_CAN_RESTART_PLAYER = 0x23F82B0;
     static const uintptr_t OBJECT_CRASH_FUNC = 0x1E2B6C0;
     static const uintptr_t AISYSTEM_SPAWN_BOT = 0x496DB0;
@@ -1503,6 +1506,15 @@ namespace Networking {
                 
                 FinalRelevantCount++;
 
+                // As in the engine: nothing is sent on a channel that is closing, and a torn-off actor never
+                // gets a new channel (the player's game would make a copy that nothing ever removes).
+                if (Channel && (*reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(Channel) + 0x30) & 0x02)) {
+                    continue;   // UChannel::Closing
+                }
+                if (Channel == nullptr && Actor && Actor->bTearOff) {
+                    continue;
+                }
+
                 if (Channel == nullptr && Actor) {
                     Channel = reinterpret_cast<UActorChannel * (*)(UNetConnection*, EChannelType, bool, int)>(Globals::ModuleBase + PLOffsets::CREATE_CHANNEL)(Connection, EChannelType::CHTYPE_Actor, true, -1);
 
@@ -1524,6 +1536,17 @@ namespace Networking {
 
                         ActorUpdatesThisConnection++;
                         OutUpdated++;
+
+                        // As in the engine: once a torn-off actor is sent, its channel is closed. Only the close
+                        // makes the player's game take the actor over and finish its death (hitbox off, removed
+                        // later). Left open, a dead minion stays hidden but can still be hit until the server
+                        // destroys it, and some, like the buff creeps, are never destroyed. Heroes keep their channel:
+                        // this server runs their death and respawn itself.
+                        static UClass* charClass = AOrionChar::StaticClass();
+                        static UClass* heroClass = AOrionCharHero::StaticClass();
+                        if (Actor->bTearOff && !Actor->bNetStartup && Actor->IsA(charClass) && !Actor->IsA(heroClass)) {
+                            reinterpret_cast<void(*)(UChannel*)>(Globals::ModuleBase + PLOffsets::UCHANNEL_CLOSE)(Channel);
+                        }
                     }
                     else {
                         reinterpret_cast<void(*)(AActor*)>(Globals::ModuleBase + PLOffsets::FORCE_NET_UPDATE)(Actor);
