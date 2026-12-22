@@ -42,7 +42,7 @@ Also thanks to:
 - **Does not contain:** game files, game assets, game binaries, compiled DLLs, or the generated
   SDK headers. You need **your own, legitimately obtained copy of the game client (v45)**.
   This project does not tell you where to get one and does not link to any download.
-- **No prebuilt DLLs are distributed.** Build them yourself (below).
+- **Prebuilt DLLs** are on the Releases page, built by GitHub Actions from the tagged commit, with SHA-256 checksums and a build attestation. They contain no game files. Or build them yourself (below).
 
 ## Build
 
