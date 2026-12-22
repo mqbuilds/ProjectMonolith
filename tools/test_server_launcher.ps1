@@ -49,3 +49,4 @@ finally {
 
 if ($failed) { Write-Host "$failed failed" -ForegroundColor Red; exit 1 }
 Write-Host 'all passed'
+exit 0   # the launcher's own exit code (1, no game in the test folder) must not become this script's
