@@ -20,6 +20,9 @@ jobs:
       - name: Test the packaging
         shell: pwsh
         run: ./tools/test_package.ps1
+      - name: Test the server launcher
+        shell: pwsh
+        run: ./tools/test_server_launcher.ps1
       - name: Test the release notes
         run: python -m unittest discover -s tools -p "test_*.py"
       - name: Build (fetches the SDK at its pinned commit and checks its checksum)

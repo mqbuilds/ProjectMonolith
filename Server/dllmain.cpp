@@ -81,6 +81,7 @@ namespace ServerConfig {
     TeamMessages::Mapping TeamMessageActions; // those choices, empty while they are off
     bool  GemsOnlyPicked           = false;  // the players get only the gems in "gems" (none if it is empty), not the bots' gems as well
     int   SurrenderInitialCooldownSec = -1;  // seconds before a team may start its first surrender vote; -1 = the game's own value
+    bool  HideWindow               = false;  // hide the server's splash screen and game window; its console stays
 
     inline SDK::EAIBotDifficulty ParseDifficulty(const std::string& s) {
         std::string lo; lo.reserve(s.size());
@@ -185,6 +186,7 @@ namespace ServerConfig {
         readBool  ("custom_team_messages",           CustomTeamMessages);
         readInt   ("surrender_initial_cooldown_sec", SurrenderInitialCooldownSec, -1, 3600);
         readBool  ("gems_only_picked",               GemsOnlyPicked);
+        readBool  ("hide_window",                    HideWindow);
         TeamMessageActions.clear();
         if (CustomTeamMessages && root["team_messages"].isObject()) {
             static std::set<std::string> warned;    // this runs several times per match
@@ -217,7 +219,8 @@ namespace ServerConfig {
                   << "[CONFIG]   auto_fill_bots                 = " << (AutoFillBots ? "true" : "false") << std::endl
                   << "[CONFIG]   auto_start_delay_sec           = " << AutoStartDelaySec << std::endl
                   << "[CONFIG]   surrender_initial_cooldown_sec = " << SurrenderInitialCooldownSec << std::endl
-                  << "[CONFIG]   gems_only_picked               = " << (GemsOnlyPicked ? "true" : "false") << std::endl;
+                  << "[CONFIG]   gems_only_picked               = " << (GemsOnlyPicked ? "true" : "false") << std::endl
+                  << "[CONFIG]   hide_window                    = " << (HideWindow ? "true" : "false") << std::endl;
     }
 }
 
@@ -16796,9 +16799,38 @@ static void WaitForEngineWorld() {
               << " s gewartet) - setze Hooks." << std::endl;
 }
 
+// Hides this process's windows (the splash screen, then the game window) but never the console or a dialog, so
+// error messages stay visible. The engine creates its windows after the DLL loads and can show one again when it
+// changes the window mode, so keep checking.
+static BOOL CALLBACK HideOwnWindow(HWND w, LPARAM) {
+    static std::set<std::string> logged;
+    DWORD owner = 0;
+    char cls[64] = { 0 };
+    GetWindowThreadProcessId(w, &owner);
+    if (owner != GetCurrentProcessId() || w == GetConsoleWindow() || !IsWindowVisible(w)) return TRUE;
+    GetClassNameA(w, cls, sizeof cls);
+    if (strcmp(cls, "#32770") == 0) return TRUE;
+    ShowWindowAsync(w, SW_HIDE);    // async: never wait on a busy game thread
+    if (logged.insert(cls).second) std::cout << "[WINDOW] hid " << cls << std::endl;
+    return TRUE;
+}
+
+static DWORD WINAPI HideWindowThread(LPVOID) {
+    while (true) {
+        EnumWindows(HideOwnWindow, 0);
+        Sleep(100);
+    }
+}
+
 void Main() {
 
     InitConsole();
+
+    ServerConfig::LoadFromFile();
+    if (ServerConfig::HideWindow) {
+        std::cout << "[WINDOW] hiding the server's windows" << std::endl;
+        CreateThread(nullptr, 0, HideWindowThread, nullptr, 0, nullptr);
+    }
 
     Globals::ModuleBase = (uintptr_t)GetModuleHandleA("OrionClient-Win64-Shipping-Server.exe");
 

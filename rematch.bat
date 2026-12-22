@@ -51,7 +51,7 @@ taskkill /f /im "%SERVEREXE%" >nul 2>&1
 powershell -NoProfile -Command "$t=0; while((Get-NetUDPEndpoint -LocalPort %PORT% -ErrorAction SilentlyContinue) -and $t -lt 30){Start-Sleep 1; $t++}"
 
 REM --- 3) server with the same settings ----------------------------------------
-set "SERVERARGS=-epicportal -log"
+set "SERVERARGS=-epicportal -log -windowed -ResX=640 -ResY=360"
 if exist "%~dp0server_args.txt" set /p SERVERARGS=<"%~dp0server_args.txt"
 echo server.json:
 type "%~dp0server.json"

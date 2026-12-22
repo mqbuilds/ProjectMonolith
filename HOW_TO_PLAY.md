@@ -80,8 +80,10 @@ This is also the first part of playing alone against bots (see above).
      your internet upload speed; 50000 is the tested default. On later starts it only asks
      whether to keep the saved value.
 
-   It saves the settings to `server.json` and starts the server automatically.
-2. **Wait until the update error message appears** in the game window / log. You don't need to
+   It saves the settings to `server.json` and starts the server automatically. The server runs
+   in its log window only; its game window stays hidden, so it does not flicker or take the screen
+   from your own game.
+2. **Wait until the update error message appears** in the log. You don't need to
    press anything (F8 is no longer needed; it only works as a manual fallback).
 3. **Wait a few seconds** while the server prepares the match by itself. As soon as the log shows
 

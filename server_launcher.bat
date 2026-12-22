@@ -7,6 +7,7 @@ REM ===========================================================================
 REM  Project Monolith Server Launcher  (with input validation)
 REM  - Builds/edits server.json (read by Server DLL on F1 and F4 press)
 REM  - Launches: OrionClient-Win64-Shipping-Server.exe -epicportal -log
+REM              -windowed -ResX=640 -ResY=360  (window hidden by the DLL)
 REM
 REM  PLACEMENT: copy this .bat next to OrionClient-Win64-Shipping-Server.exe
 REM
@@ -346,6 +347,7 @@ echo     "auto_start_min_players":         !AUTOMIN!,
 echo     "auto_start_max_wait_sec":        !AUTOWAIT!,
 echo     "auto_fill_bots":                 !AUTOFILL!,
 echo     "auto_start_delay_sec":           !AUTODELAY!,
+echo     "hide_window":                    true,
 echo     "boss_periodic_log_interval_sec": 60.0
 echo }
 ) > "%SCONFIG%"
@@ -357,6 +359,14 @@ echo.
 echo ============================================================
 echo.
 
+REM The server opens a game window even with -nullrhi. Windowed and small, it
+REM cannot take exclusive fullscreen from a client on the same PC (no flicker),
+REM and the DLL hides it (hide_window).
+set "SERVERARGS=-epicportal -log -windowed -ResX=640 -ResY=360 !HEADLESSARGS!"
+
+REM rematch.bat starts the server again with these same arguments.
+> "%~dp0server_args.txt" echo !SERVERARGS!
+
 if not exist "%~dp0%SERVEREXE%" (
     echo WARNING: %SERVEREXE% not found in this folder.
     echo Place this .bat next to the server executable.
@@ -365,11 +375,8 @@ if not exist "%~dp0%SERVEREXE%" (
     exit /b 1
 )
 
-REM rematch.bat starts the server again with these same arguments.
-> "%~dp0server_args.txt" echo -epicportal -log !HEADLESSARGS!
-
 echo Launching server...
-start "" "%~dp0%SERVEREXE%" -epicportal -log !HEADLESSARGS!
+start "" "%~dp0%SERVEREXE%" !SERVERARGS!
 echo Done.
 timeout /t 3 >nul
 endlocal
