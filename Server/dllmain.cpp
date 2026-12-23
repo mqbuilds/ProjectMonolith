@@ -20,6 +20,7 @@
 #include <set>
 #include <vector>
 #include <cmath>
+#include <random>
 #include <string>
 #include <fstream>
 #include <Windows.h>
@@ -787,142 +788,472 @@ namespace DamageCalculations {
         return (reinterpret_cast<__int64 (*)()>(Globals::ModuleBase + PLOffsets::GET_DAMAGE_STATICS)());
     }
 
-    float GetDamageCalcInput(__int64 offset, FGameplayEffectCustomExecutionParameters* params) {
+    // The hit's tags, as the engine passes them when it reads captured stats. Modifiers with a tag filter, such
+    // as a turret's resistance that skips basic damage, only work when these are given.
+    struct HitTags {
+        std::vector<FGameplayTag> sourceTags, sourceParents, targetTags, targetParents;
+        FGameplayTagContainer source{}, target{};
+    };
+
+    void AppendTags(std::vector<FGameplayTag>& tags, std::vector<FGameplayTag>& parents, const FGameplayTagContainer& c) {
+        for (int i = 0; i < c.GameplayTags.NumElements; ++i) tags.push_back(c.GameplayTags.Data[i]);
+        for (int i = 0; i < c.ParentTags.NumElements; ++i) parents.push_back(c.ParentTags.Data[i]);
+    }
+
+    void PointAt(FGameplayTagContainer& c, std::vector<FGameplayTag>& tags, std::vector<FGameplayTag>& parents) {
+        c.GameplayTags.Data = tags.data();
+        c.GameplayTags.NumElements = c.GameplayTags.MaxElements = static_cast<int32>(tags.size());
+        c.ParentTags.Data = parents.data();
+        c.ParentTags.NumElements = c.ParentTags.MaxElements = static_cast<int32>(parents.size());
+    }
+
+    void BuildHitTags(const FGameplayEffectSpec* spec, HitTags& h) {
+        if (!spec) return;
+        AppendTags(h.sourceTags, h.sourceParents, spec->CapturedSourceTags.CapturedActorTags);
+        AppendTags(h.sourceTags, h.sourceParents, spec->CapturedSourceTags.CapturedSpecTags);
+        AppendTags(h.sourceTags, h.sourceParents, spec->CapturedSourceTags.ScopedTags);
+        if (spec->Def) AppendTags(h.sourceTags, h.sourceParents, spec->Def->InheritableGameplayEffectTags.CombinedTags);
+        AppendTags(h.sourceTags, h.sourceParents, spec->DynamicAssetTags);
+        AppendTags(h.targetTags, h.targetParents, spec->CapturedTargetTags.CapturedActorTags);
+        AppendTags(h.targetTags, h.targetParents, spec->CapturedTargetTags.CapturedSpecTags);
+        AppendTags(h.targetTags, h.targetParents, spec->CapturedTargetTags.ScopedTags);
+        PointAt(h.source, h.sourceTags, h.sourceParents);
+        PointAt(h.target, h.targetTags, h.targetParents);
+    }
+
+    float GetDamageCalcInput(__int64 offset, FGameplayEffectCustomExecutionParameters* params, const HitTags* tags = nullptr) {
         float out = 0.0f;
         FAggregatorEvaluateParameters secondParams = FAggregatorEvaluateParameters();
+        if (tags) {
+            secondParams.SourceTags = &tags->source;
+            secondParams.TargetTags = &tags->target;
+        }
         bool calcSucceeded = reinterpret_cast<bool(*)(FGameplayEffectCustomExecutionParameters*, FGameplayEffectAttributeCaptureDefinition*, FAggregatorEvaluateParameters*, float*)>(Globals::ModuleBase + PLOffsets::CALCULATE_CAPTURED_ATTRIBUTE_MAGNITUDE)(params, (FGameplayEffectAttributeCaptureDefinition*)(GetDamageStatics() + offset), &secondParams, &out);
         return out;
     }
 
 
-        float CalculateDamage(UOrionDamage * damageObject, SDK::Params::GameplayEffectExecutionCalculation_Execute * params) {
-        
-            float total = 0.0f;
-            
-            float BasePower = GetDamageCalcInput(0x38, &params->ExecutionParams);
-
-            float AttackRating = GetDamageCalcInput(0x68, &params->ExecutionParams);
-
-            float AoERating = GetDamageCalcInput(0x2D8, &params->ExecutionParams);
-
-            total = BasePower + AttackRating + AoERating;
-
-            constexpr bool ENABLE_MINION_DMG_FIX = true;
-            if (ENABLE_MINION_DMG_FIX
-                && BasePower > 0.0f
-                && fabs(BasePower - AttackRating) < 0.01f) {
-                AActor* dmgSrc = nullptr;
-                if (params->ExecutionParams.OwningSpec) {
-                    UOrionAbilitySystemComponent* sASC =
-                        reinterpret_cast<UOrionAbilitySystemComponent* (*)(FGameplayEffectContextHandle*)>(
-                            Globals::ModuleBase + PLOffsets::GET_INSTIGATOR_ASC)(
-                                &params->ExecutionParams.OwningSpec->EffectContext);
-                    if (sASC && IsValidUE4Object(sASC)) dmgSrc = sASC->AvatarActor;
-                }
-                if (dmgSrc && IsValidUE4Object(dmgSrc)) {
-                    std::string sn = dmgSrc->GetFullName();
-                    bool isMinionCreep =
-                          sn.find("Minion") != std::string::npos || sn.find("minion") != std::string::npos
-                       || sn.find("Creep")  != std::string::npos || sn.find("creep")  != std::string::npos;
-                    bool isHero = dmgSrc->IsA(AOrionCharHero::StaticClass());
-                    bool isBoss = sn.find("Dragon")     != std::string::npos || sn.find("dragon")     != std::string::npos
-                               || sn.find("PrimeHelix") != std::string::npos || sn.find("primehelix") != std::string::npos;
-                    if ((isMinionCreep || isBoss) && !isHero) {
-                        float corrected = BasePower + AoERating;
-                        total = corrected;
-                    }
-                }
-            }
-
-            return total;
-
+    // Offsets of the capture definitions in the game's damage statics: 8 + 0x30 * index, in the order the
+    // game declares them (read from the statics constructor at GET_DAMAGE_STATICS).
+    namespace Cap {
+        constexpr __int64 Health = 0x8, BasePower = 0x38, AttackRating = 0x68, AttackRatingCoeffecient = 0x98,
+            DamageBonusSource = 0xC8, DamageBonusTarget = 0xF8, DamageResistance = 0x128, ShieldPenetration = 0x158,
+            Shield = 0x188, TargetMaxDamage = 0x1B8, LifeStealRating = 0x1E8, LifeGrantRating = 0x218,
+            PerseveranceRating = 0x248, DamageToEnergyConversionRating = 0x278, AoERating = 0x2A8, CleaveRating = 0x2D8,
+            CriticalDamageChance = 0x308, CriticalDamageBonus = 0x338, BasicResistanceRating = 0x368,
+            AbilityResistanceRating = 0x398, BasicPenetrationRating = 0x3C8, AbilityPenetrationRating = 0x3F8,
+            BasicPenetrationPCT = 0x428, AbilityPenetrationPCT = 0x458, FlatDamageBonus = 0x488, FlatDamageBlock = 0x4B8,
+            MinHealth = 0x4E8;
     }
 
+    // What the effect is, from its tags (GameplayEffect.DamageType.Basic / .Ability). Cached per effect class.
+    struct EffectTraits { bool basic = false; bool ability = false; bool canCleave = false; };
 
-    void ApplyDamage(UOrionDamage * damageObject, SDK::Params::GameplayEffectExecutionCalculation_Execute * params, float damage) {
-        params->OutExecutionOutput.OutputModifiers = *(reinterpret_cast<TArray<FGameplayModifierEvaluatedData>*>(EngineLogic::Malloc(sizeof(TArray<FGameplayModifierEvaluatedData>), 0)));
+    EffectTraits TraitsOf(const FGameplayEffectSpec* spec) {
+        static std::unordered_map<const UGameplayEffect*, EffectTraits> cache;
+        if (!spec || !spec->Def) return {};
+        auto it = cache.find(spec->Def);
+        if (it != cache.end()) return it->second;
+        EffectTraits t;
+        const TArray<FGameplayTag>& tags = spec->Def->InheritableGameplayEffectTags.CombinedTags.GameplayTags;
+        for (int i = 0; i < tags.Count(); ++i) {
+            const std::string name = tags[i].TagName.ToString();
+            if (name == "GameplayEffect.DamageType.Basic") t.basic = true;
+            else if (name == "GameplayEffect.DamageType.Ability") t.ability = true;
+            else if (name == "GameplayEffect.DamageTrait.CanCleave") t.canCleave = true;
+        }
+        cache.emplace(spec->Def, t);
+        return t;
+    }
 
-        FGameplayModifierEvaluatedData* evaluatedData = reinterpret_cast<FGameplayModifierEvaluatedData*>(EngineLogic::Malloc(sizeof(FGameplayModifierEvaluatedData), 0));
+    // The first (uncleaved) hit of each source, for the cleaved hits that follow it in the same attack.
+    struct FirstHit { bool valid = false; float unmitigated = 0.0f; bool crit = false; };
+    struct StoredHit { float unmitigated; bool crit; ULONGLONG at; };
+    std::unordered_map<const void*, StoredHit>& FirstHits() { static std::unordered_map<const void*, StoredHit> hits; return hits; }
 
-        FGameplayEffectAttributeCaptureDefinition toCapture = FGameplayEffectAttributeCaptureDefinition();
+    void RememberFirstHit(const void* source, float unmitigated, bool crit) {
+        if (!source) return;
+        auto& hits = FirstHits();
+        if (hits.size() > 512) hits.clear();
+        hits[source] = { unmitigated, crit, GetTickCount64() };
+    }
 
-        toCapture = damageObject->RelevantAttributesToCapture[0];
+    FirstHit FirstHitOf(const void* source) {
+        auto& hits = FirstHits();
+        auto it = hits.find(source);
+        if (it == hits.end() || GetTickCount64() - it->second.at > 1000) return {};
+        return { true, it->second.unmitigated, it->second.crit };
+    }
 
-        if (toCapture.AttributeToCapture.Attribute && (uintptr_t)toCapture.AttributeToCapture.Attribute != 0xffffffff) {
-            FGameplayAttribute newAttr = *(reinterpret_cast<FGameplayAttribute*>(EngineLogic::Malloc(sizeof(FGameplayAttribute*), 0)));;
+    bool IsCleaved(const FGameplayEffectSpec* spec) {
+        static FName cleaved{};
+        if (!cleaved.ComparisonIndex) cleaved = Globals::GetKismetStringLibrary()->Conv_StringToName(L"Damage.Cleaved");
+        // The game adds it to the source's captured spec tags (FTagContainerAggregator::GetSpecTags).
+        for (const FGameplayTagContainer* c : { &spec->CapturedSourceTags.CapturedSpecTags, &spec->DynamicAssetTags }) {
+            const TArray<FGameplayTag>& tags = c->GameplayTags;
+            for (int i = 0; i < tags.Count(); ++i)
+                if (tags[i].TagName.ComparisonIndex == cleaved.ComparisonIndex && tags[i].TagName.Number == cleaved.Number) return true;
+        }
+        return false;
+    }
 
-            newAttr.Attribute = toCapture.AttributeToCapture.Attribute;
-            newAttr.AttributeName = FString();
-            void* str = EngineLogic::Malloc(sizeof(L"Health"), 0);
-            const wchar_t* my_str = L"Health";
-            memcpy_s(str, sizeof(L"Health"), my_str, sizeof(L"Health"));
-            
-            newAttr.AttributeOwner = toCapture.AttributeToCapture.AttributeOwner;
+    // The game's armor table (Balance/DamageResistanceRating): reduction = R / (R + 100) from 0 up; below 0 the
+    // target takes 1 - 0.99^|R| more instead.
+    float ArmorReduction(float rating) {
+        if (rating >= 0.0f) return rating / (rating + 100.0f);
+        return -(1.0f - std::pow(0.99f, -rating));
+    }
 
-            evaluatedData->Attribute = newAttr;
+    // Percent stats come as a fraction (0.15) in most effects; a few cards may use whole numbers (15).
+    float Fraction(float v) { return v > 1.0f ? v / 100.0f : v; }
 
-            evaluatedData->IsValid = true;
+    struct DamageResult {
+        float raw = 0, afterCrit = 0, armor = 0, reduction = 0, total = 0;
+        float shieldLoss = 0, healthLoss = 0;
+        float lifeSteal = 0, perseverance = 0, mana = 0;
+        float health = 0;
+        bool basic = false, ability = false, crit = false, minHealthClamped = false, cleaved = false;
+    };
 
-            evaluatedData->Handle = *(reinterpret_cast<FActiveGameplayEffectHandle*>(EngineLogic::Malloc(sizeof(FActiveGameplayEffectHandle), 0)));
-            evaluatedData->Magnitude = damage * -1.0;
-            evaluatedData->ModifierOp = EGameplayModOp::Additive;
+    DamageResult CalculateDamage(UOrionDamage* damageObject, SDK::Params::GameplayEffectExecutionCalculation_Execute* params) {
+        HitTags tags;
+        BuildHitTags(params->ExecutionParams.OwningSpec, tags);
+        auto in = [&](__int64 offset) { return GetDamageCalcInput(offset, &params->ExecutionParams, &tags); };
+        DamageResult r;
+        const EffectTraits traits = TraitsOf(params->ExecutionParams.OwningSpec);
+        r.basic = traits.basic;
+        r.ability = traits.ability || !traits.basic;
 
+        // Base damage plus the source's Power times this ability's scaling. Minions and creeps have scaling 0.
+        r.raw = in(Cap::BasePower) + in(Cap::AttackRating) * in(Cap::AttackRatingCoeffecient);
 
-            newAttr.AttributeName.Data = (wchar_t*)str;
-            newAttr.AttributeName.NumElements = 6;
-            newAttr.AttributeName.MaxElements = 6;
+        // Cleave: the game applies the hit again to targets near the first one, with Damage.Cleaved added. Those
+        // take the source's CleaveRating times the first hit's damage before armor (its crit included) and roll no
+        // crit of their own (FScopedCleaveDamageHelper in the game).
+        UAbilitySystemComponent* sourceASC = reinterpret_cast<UAbilitySystemComponent* (*)(FGameplayEffectContextHandle*)>(
+            Globals::ModuleBase + PLOffsets::GET_INSTIGATOR_ASC)(&params->ExecutionParams.OwningSpec->EffectContext);
+        r.cleaved = IsCleaved(params->ExecutionParams.OwningSpec);
+        if (r.cleaved) {
+            const FirstHit first = FirstHitOf(sourceASC);
+            r.crit = first.crit;
+            r.afterCrit = (first.valid ? first.unmitigated : r.raw) * (std::max)(0.0f, in(Cap::CleaveRating));
+        }
 
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.OutputModifiers.Data = evaluatedData;
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.OutputModifiers.NumElements = 1;
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.OutputModifiers.MaxElements = 1;
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.bHandledGameplayCuesManually = false;
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.bHandledStackCountManually = false;
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.bTriggerConditionalGameplayEffects = true;
+        // Crits: basic damage only. A crit adds 50% times the crit bonus, which starts at 1 (cards raise it).
+        if (!r.cleaved) r.afterCrit = r.raw;
+        if (r.basic && !r.cleaved) {
+            const float chance = (std::clamp)(Fraction(in(Cap::CriticalDamageChance)), 0.0f, 1.0f);
+            static std::mt19937 rng{ std::random_device{}() };
+            if (chance > 0.0f && std::uniform_real_distribution<float>(0.0f, 1.0f)(rng) < chance) {
+                const float bonus = in(Cap::CriticalDamageBonus);
+                r.crit = true;
+                r.afterCrit = r.raw * (1.0f + 0.5f * (bonus > 0.0f ? bonus : 1.0f));
+            }
+        }
+
+        if (!r.cleaved && traits.canCleave) RememberFirstHit(sourceASC, r.afterCrit, r.crit);
+
+        // Armor of the matching type after penetration: (armor - flat pen) x (1 - % pen).
+        const float armor = in(r.basic ? Cap::BasicResistanceRating : Cap::AbilityResistanceRating);
+        const float flatPen = in(r.basic ? Cap::BasicPenetrationRating : Cap::AbilityPenetrationRating);
+        const float pctPen = (std::clamp)(Fraction(in(r.basic ? Cap::BasicPenetrationPCT : Cap::AbilityPenetrationPCT)), 0.0f, 1.0f);
+        r.armor = (armor - flatPen) * (1.0f - pctPen);
+        r.reduction = ArmorReduction(r.armor);
+        float damage = r.afterCrit * (1.0f - r.reduction);
+
+        // Damage multipliers start at 1 (an effect adds 0.2 for +20%); resistance is a fraction, 1 = immune.
+        const float bonusSource = in(Cap::DamageBonusSource);
+        const float bonusTarget = in(Cap::DamageBonusTarget);
+        damage *= (bonusSource > 0.0f ? bonusSource : 1.0f) * (bonusTarget > 0.0f ? bonusTarget : 1.0f);
+        damage *= 1.0f - (std::min)(in(Cap::DamageResistance), 1.0f);
+        damage = (std::max)(0.0f, damage + in(Cap::FlatDamageBonus) - in(Cap::FlatDamageBlock));
+        const float maxDamage = in(Cap::TargetMaxDamage);
+        if (maxDamage > 0.0f) damage = (std::min)(damage, maxDamage);
+        r.total = damage;
+
+        // Shield takes the hit first, except the share that shield penetration lets through.
+        const float shield = (std::max)(0.0f, in(Cap::Shield));
+        const float shieldPen = (std::clamp)(Fraction(in(Cap::ShieldPenetration)), 0.0f, 1.0f);
+        r.shieldLoss = (std::min)(shield, damage * (1.0f - shieldPen));
+        r.healthLoss = damage - r.shieldLoss;
+
+        // Never below the target's minimum health (used by effects that keep someone alive).
+        const float health = in(Cap::Health), minHealth = in(Cap::MinHealth);
+        r.health = health;
+        if (minHealth > 0.0f && health - r.healthLoss < minHealth) {
+            r.healthLoss = (std::max)(0.0f, health - minHealth);
+            r.minHealthClamped = true;
+        }
+
+        // What the attacker gets back, as a percent of the damage after armor (not capped by the target's
+        // health). The target's LifeGrantRating heals whoever hits it. Tag filters on the ratings decide
+        // basic-only or ability-only versions.
+        r.lifeSteal = (in(Cap::LifeStealRating) + in(Cap::LifeGrantRating)) / 100.0f * r.total;
+        // Perseverance (e.g. Shielding Strikes, 20%): a 3 s shield; since 42.1 not from cleaved targets.
+        r.perseverance = r.cleaved ? 0.0f : in(Cap::PerseveranceRating) / 100.0f * r.total;
+        r.mana = in(Cap::DamageToEnergyConversionRating) / 100.0f * r.total;
+        return r;
+    }
+
+    // One output modifier for an attribute of the target (Health or Shield), in memory the engine frees itself.
+    void FillModifier(FGameplayModifierEvaluatedData* out, const FGameplayAttribute& from, const wchar_t* name, float loss) {
+        memset(out, 0, sizeof(FGameplayModifierEvaluatedData));
+        const size_t chars = wcslen(name) + 1;
+        wchar_t* str = reinterpret_cast<wchar_t*>(EngineLogic::Malloc(chars * sizeof(wchar_t), 0));
+        memcpy_s(str, chars * sizeof(wchar_t), name, chars * sizeof(wchar_t));
+        out->Attribute.Attribute = from.Attribute;
+        out->Attribute.AttributeOwner = from.AttributeOwner;
+        out->Attribute.AttributeName.Data = str;
+        out->Attribute.AttributeName.NumElements = static_cast<int32>(chars);
+        out->Attribute.AttributeName.MaxElements = static_cast<int32>(chars);
+        out->ModifierOp = EGameplayModOp::Additive;
+        out->Magnitude = -loss;
+        out->IsValid = true;
+    }
+
+    // An effect the attacker gives itself after a hit (lifesteal, perseverance shield, mana), with the amount in
+    // the SetByCaller tag that the game's own template reads.
+    void ApplyToSource(UAbilitySystemComponent* source, TSubclassOf<UGameplayEffect> effect, const wchar_t* tag, float amount) {
+        if (!source || !IsValidUE4Object(source) || !effect.Get() || amount <= 0.0f) return;
+        static std::unordered_map<const wchar_t*, FName> names;
+        auto it = names.find(tag);
+        if (it == names.end()) it = names.emplace(tag, Globals::GetKismetStringLibrary()->Conv_StringToName(tag)).first;
+        FGameplayTag dataTag{};
+        dataTag.TagName = it->second;
+        FGameplayEffectSpecHandle spec = source->MakeOutgoingSpec(effect, 1.0f, source->MakeEffectContext());
+        spec = UAbilitySystemBlueprintLibrary::AssignTagSetByCallerMagnitude(spec, dataTag, amount);
+        source->BP_ApplyGameplayEffectSpecToSelf(spec);
+    }
+
+    void ApplySourceEffects(UOrionDamage* damageObject, SDK::Params::GameplayEffectExecutionCalculation_Execute* params, const DamageResult& r) {
+        if (r.lifeSteal <= 0.0f && r.perseverance <= 0.0f && r.mana <= 0.0f) return;
+        UOrionAbilitySystemComponent* source = reinterpret_cast<UOrionAbilitySystemComponent* (*)(FGameplayEffectContextHandle*)>(
+            Globals::ModuleBase + PLOffsets::GET_INSTIGATOR_ASC)(&params->ExecutionParams.OwningSpec->EffectContext);
+        ApplyToSource(source, damageObject->LifeStealGameplayEffect, L"SetByCaller.Lifesteal", r.lifeSteal);
+        ApplyToSource(source, damageObject->PerseveranceShieldGameplayEffect, L"SetByCaller.MaxShield", r.perseverance);
+        ApplyToSource(source, damageObject->DamageToEnergyConversionGameplayEffect, L"SetByCaller.Mana", r.mana);
+    }
+
+    // Hit signals for cards and abilities that wait for damage (UOrionAbilityTask_WaitDamage, event keywords).
+    // The game's damage execution pushed three contexts that the listeners read, then broadcast the keyword
+    // through the game state's AOrionGameEventManager, keyed by player state and tag. The push of the damage
+    // context lived only in the stripped execution, so that stack is filled here by hand.
+    namespace Signals {
+        template <typename T> struct Stack { T* data; int32 num; int32 max; };
+
+        // FQualifierContextGameplayEffect: the spec and the ASC it is applied to.
+        struct SpecContext { FGameplayEffectSpec* spec; UAbilitySystemComponent* target; };
+        // The other party of the event: its ASC, avatar, owning player state, controller and team (4 = none).
+        struct AuxContext { UAbilitySystemComponent* asc; AActor* avatar; AActor* playerState; AActor* controller; int32 team; int32 pad; };
+        static_assert(sizeof(SpecContext) == 0x10 && sizeof(AuxContext) == 0x28 && sizeof(FQualifierContextDamage) == 0x28, "context layout");
+
+        constexpr uintptr_t SPEC_STACK = 0x54BF910, DAMAGE_STACK = 0x54BF920, AUX_STACK = 0x54BF950;
+        constexpr uintptr_t PUSH_SPEC = 0x36FAD0, POP_SPEC = 0x36F5A0, PUSH_AUX = 0x36F9A0, POP_AUX = 0x36F4A0;
+        constexpr uintptr_t BROADCAST = 0x69B410;            // AOrionGameEventManager: (manager, player state, tag)
+        constexpr uintptr_t TEAM_INTERFACE = 0xB60A50, IMPLEMENTS_INTERFACE = 0xD5B310, GET_TEAM = 0x86BA70;
+        constexpr uintptr_t WEAK_ASSIGN = 0xEB18A0;          // FWeakObjectPtr = UObject*
+        constexpr int32 MAX_DEPTH = 16;
+
+        template <typename F> F At(uintptr_t offset) { return reinterpret_cast<F>(Globals::ModuleBase + offset); }
+
+        FName Tag(const std::wstring& name) {
+            static std::unordered_map<std::wstring, FName> names;
+            auto it = names.find(name);
+            if (it == names.end()) it = names.emplace(name, Globals::GetKismetStringLibrary()->Conv_StringToName(name.c_str())).first;
+            return it->second;
+        }
+
+        AActor* PlayerStateOf(UAbilitySystemComponent* asc) {
+            AActor* owner = asc ? asc->OwnerActor : nullptr;
+            return owner && IsValidUE4Object(owner) && owner->IsA(AOrionPlayerState_Game::StaticClass()) ? owner : nullptr;
+        }
+
+        AuxContext AuxOf(UAbilitySystemComponent* asc) {
+            AuxContext aux{ asc, asc->AvatarActor, PlayerStateOf(asc), nullptr, 4, 0 };
+            if (aux.playerState) aux.controller = aux.playerState->Owner;
+            AActor* teamActor = aux.avatar ? aux.avatar : aux.playerState;
+            if (teamActor && At<bool (*)(UClass*, UClass*)>(IMPLEMENTS_INTERFACE)(teamActor->Class, At<UClass* (*)()>(TEAM_INTERFACE)()))
+                aux.team = At<int32 (*)(AActor*)>(GET_TEAM)(teamActor);
+            return aux;
+        }
+
+        float MaxHealthOf(UAbilitySystemComponent* asc) {
+            for (int32 i = 0; i < asc->SpawnedAttributes.Count(); i++) {
+                UAttributeSet* set = asc->SpawnedAttributes[i];
+                if (set && IsValidUE4Object(set) && set->IsA(UOrionHealthSet::StaticClass()))
+                    return static_cast<UOrionHealthSet*>(set)->MaxHealth;
+            }
+            return 0.0f;
+        }
+
+        bool PushDamage(const FQualifierContextDamage& context) {
+            auto* stack = reinterpret_cast<Stack<FQualifierContextDamage>*>(Globals::ModuleBase + DAMAGE_STACK);
+            if (stack->num >= MAX_DEPTH) return false;
+            if (stack->max < MAX_DEPTH) {
+                // Nothing else in the game grows or shrinks this stack, so a fixed buffer is enough. The old one
+                // (if any) stays allocated, once per process.
+                auto* data = static_cast<FQualifierContextDamage*>(EngineLogic::Malloc(sizeof(FQualifierContextDamage) * MAX_DEPTH, 16));
+                if (!data) return false;
+                for (int32 i = 0; i < stack->num; i++) data[i] = stack->data[i];
+                stack->data = data;
+                stack->max = MAX_DEPTH;
+            }
+            stack->data[stack->num++] = context;
+            return true;
+        }
+
+        void PopDamage() {
+            auto* stack = reinterpret_cast<Stack<FQualifierContextDamage>*>(Globals::ModuleBase + DAMAGE_STACK);
+            if (stack->num > 0) stack->num--;
+        }
+
+        void Broadcast(AOrionGameEventManager* manager, AActor* listener, const AuxContext& other, const wchar_t* tag, const wchar_t* typedTag) {
+            if (!listener) return;
+            AuxContext aux = other;
+            At<void (*)(AuxContext*)>(PUSH_AUX)(&aux);
+            At<void (*)(AOrionGameEventManager*, AActor*, FName)>(BROADCAST)(manager, listener, Tag(tag));
+            At<void (*)(AOrionGameEventManager*, AActor*, FName)>(BROADCAST)(manager, listener, Tag(typedTag));
+            AuxContext popped{};
+            At<void (*)(AuxContext*)>(POP_AUX)(&popped);
+        }
+
+        void FireHit(SDK::Params::GameplayEffectExecutionCalculation_Execute* params, const DamageResult& r, float startHealth) {
+            if (r.total <= 0.0f) return;
+            auto* state = Globals::GetGameState<AOrionGameState_MOBA>();
+            AOrionGameEventManager* manager = state && IsValidUE4Object(state) ? state->GameEventManager : nullptr;
+            if (!manager || !IsValidUE4Object(manager)) return;
+
+            FGameplayEffectSpec* spec = params->ExecutionParams.OwningSpec;
+            UAbilitySystemComponent* target = params->ExecutionParams.TargetAbilitySystemComponent.Get();
+            UAbilitySystemComponent* source = reinterpret_cast<UAbilitySystemComponent* (*)(FGameplayEffectContextHandle*)>(
+                Globals::ModuleBase + PLOffsets::GET_INSTIGATOR_ASC)(&spec->EffectContext);
+            if (!target || !source || !IsValidUE4Object(source)) return;
+            const AuxContext targetAux = AuxOf(target), sourceAux = AuxOf(source);
+            if (!targetAux.playerState && !sourceAux.playerState) return;  // nobody can listen
+
+            const float maxHealth = MaxHealthOf(target);
+            const float endHealth = (std::max)(0.0f, startHealth - r.healthLoss);
+            FQualifierContextDamage context{};
+            context.TotalUnmitigatedDamage = r.afterCrit;
+            context.TotalMitigatedDamage = r.total;
+            context.FinalHealthLost = r.healthLoss;
+            context.FinalShieldLost = r.shieldLoss;
+            context.StartingHealthValue = startHealth;
+            context.EndingHealthValue = endHealth;
+            context.StartingHealthPCT = maxHealth > 0.0f ? startHealth / maxHealth : 0.0f;
+            context.EndingHealthPCT = maxHealth > 0.0f ? endHealth / maxHealth : 0.0f;
+            context.LifeStealDone = r.lifeSteal;
+            context.DidCrit = r.crit;
+            context.MinHealthClampedDamage = r.minHealthClamped;
+
+            SpecContext specContext{ spec, target };
+            At<void (*)(SpecContext*)>(PUSH_SPEC)(&specContext);
+            if (PushDamage(context)) {
+                Broadcast(manager, sourceAux.playerState, targetAux, L"EventKeyword.DamageDealt",
+                    r.basic ? L"EventKeyword.DamageDealt.Basic" : L"EventKeyword.DamageDealt.Ability");
+                Broadcast(manager, targetAux.playerState, sourceAux, L"EventKeyword.DamageTaken",
+                    r.basic ? L"EventKeyword.DamageTaken.Basic" : L"EventKeyword.DamageTaken.Ability");
+                PopDamage();
+            }
+            SpecContext popped{};
+            At<void (*)(SpecContext*)>(POP_SPEC)(&popped);
         }
     }
 
+    void ApplyDamage(UOrionDamage* damageObject, SDK::Params::GameplayEffectExecutionCalculation_Execute* params, const DamageResult& r) {
+        const FGameplayAttribute& health = damageObject->RelevantAttributesToCapture[0].AttributeToCapture;
+        if (!health.Attribute || reinterpret_cast<uintptr_t>(health.Attribute) == 0xffffffff) return;
+        const FGameplayAttribute& shield = reinterpret_cast<FGameplayEffectAttributeCaptureDefinition*>(GetDamageStatics() + Cap::Shield)->AttributeToCapture;
+        const bool withShield = r.shieldLoss > 0.0f && shield.Attribute;
 
-        void ProcDamageSFX(SDK::Params::GameplayEffectExecutionCalculation_Execute * params, float damage) {
+        const int count = withShield ? 2 : 1;
+        auto* mods = reinterpret_cast<FGameplayModifierEvaluatedData*>(EngineLogic::Malloc(sizeof(FGameplayModifierEvaluatedData) * count, 0));
+        FillModifier(&mods[0], health, L"Health", r.healthLoss);
+        if (withShield) FillModifier(&mods[1], shield, L"Shield", r.shieldLoss);
 
-
-        UGameplayCueNotify_Static* gc = nullptr;
-        FGameplayCueParameters cueParams = FGameplayCueParameters();
-
-        cueParams.NormalizedMagnitude = damage;
-        cueParams.RawMagnitude = damage;
-
-        cueParams.AbilityLevel = ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->ExecutionParams.OwningSpec->Level;
-        cueParams.EffectContext = params->ExecutionParams.OwningSpec->EffectContext;
-
-        UOrionAbilitySystemComponent* instigatorASC = reinterpret_cast<UOrionAbilitySystemComponent * (*)(FGameplayEffectContextHandle*)>(Globals::ModuleBase + PLOffsets::GET_INSTIGATOR_ASC)(&params->ExecutionParams.OwningSpec->EffectContext);
-
-        FGameplayTag tag = FGameplayTag();
-
-        FPredictionKey key = FPredictionKey();
-
-        if (instigatorASC) {
-            if (instigatorASC->AvatarActor && instigatorASC->AvatarActor->IsA(AOrionCharHero::StaticClass())) {
-                key.Base = INT16_MAX;
-                key.Current = INT16_MAX;
-            }
-            else {
-                key.Base = INT16_MAX - 1;
-                key.Current = INT16_MAX - 1;
-            }
-        }
-
-
-        params->ExecutionParams.TargetAbilitySystemComponent.Get()->NetMulticast_InvokeGameplayCueExecuted_WithParams(tag, key, cueParams);
-
+        FGameplayEffectCustomExecutionOutput& out = params->OutExecutionOutput;
+        out.OutputModifiers.Data = mods;
+        out.OutputModifiers.NumElements = count;
+        out.OutputModifiers.MaxElements = count;
+        out.bHandledGameplayCuesManually = false;
+        out.bHandledStackCountManually = false;
+        out.bTriggerConditionalGameplayEffects = true;
     }
 
+
+    // Damage numbers, hit reactions and crit sounds, the way the game's execution did it: one cue per hit, tagged by
+    // the kind of target. The client's OrionGameplayCueManager draws the number and picks its style from the cue's
+    // source tags (GameplayEffect.DamageType.Basic = physical, else energy; Damage.CriticalStrike; Damage.Cleaved).
+    namespace Cues {
+        const wchar_t* TargetKind(AActor* target, const FGameplayEffectSpec* spec) {
+            if (spec->Period > 0.0f) return L"DoT";
+            if (!target || !IsValidUE4Object(target)) return L"Minion";
+            if (target->IsA(AOrionCharHero::StaticClass())) return L"Hero";
+            if (target->IsA(AOrionDamageableObjective_Core::StaticClass())) return L"Core";
+            if (target->IsA(AOrionDamageableObjective_Base::StaticClass()))
+                return target->Class->GetName().find("Inhib") != std::string::npos ? L"Inhibitor" : L"Tower";
+            return L"Minion";
+        }
+
+        void Send(UAbilitySystemComponent* target, const std::wstring& tagName, float amount, FGameplayCueParameters cue) {
+            FGameplayTag tag{};
+            tag.TagName = Signals::Tag(tagName);
+            cue.NormalizedMagnitude = amount;
+            cue.RawMagnitude = amount;
+            cue.OriginalTag = tag;
+            cue.MatchedTagName = tag;
+            target->NetMulticast_InvokeGameplayCueExecuted_WithParams(tag, FPredictionKey{}, cue);
+        }
+    }
+
+    void SendDamageCues(SDK::Params::GameplayEffectExecutionCalculation_Execute* params, const DamageResult& r) {
+        UAbilitySystemComponent* target = params->ExecutionParams.TargetAbilitySystemComponent.Get();
+        FGameplayEffectSpec* spec = params->ExecutionParams.OwningSpec;
+        if (!target || r.total <= 0.0f) return;
+        UAbilitySystemComponent* source = reinterpret_cast<UAbilitySystemComponent* (*)(FGameplayEffectContextHandle*)>(
+            Globals::ModuleBase + PLOffsets::GET_INSTIGATOR_ASC)(&spec->EffectContext);
+        AActor* sourceActor = source && IsValidUE4Object(source) ? source->AvatarActor : nullptr;
+
+        // The hit's own tags (they carry the damage type). The containers point at these vectors; the multicast
+        // copies what it sends.
+        HitTags hit;
+        BuildHitTags(spec, hit);
+        if (r.crit) {
+            FGameplayTag critTag{};
+            critTag.TagName = Signals::Tag(L"Damage.CriticalStrike");
+            hit.sourceTags.push_back(critTag);
+        }
+
+        FGameplayCueParameters cue{};
+        cue.AbilityLevel = static_cast<int32>(spec->Level);
+        cue.EffectContext = spec->EffectContext;
+        if (sourceActor) {
+            Signals::At<void (*)(void*, UObject*)>(Signals::WEAK_ASSIGN)(&cue.Instigator, sourceActor);
+            Signals::At<void (*)(void*, UObject*)>(Signals::WEAK_ASSIGN)(&cue.EffectCauser, sourceActor);
+        }
+        if (target->AvatarActor) {
+            const FVector at = target->AvatarActor->K2_GetActorLocation();
+            cue.Location.X = at.X; cue.Location.Y = at.Y; cue.Location.Z = at.Z;
+        }
+        PointAt(cue.AggregatedSourceTags, hit.sourceTags, hit.sourceParents);
+        PointAt(cue.AggregatedTargetTags, hit.targetTags, hit.targetParents);
+
+        const std::wstring kind = Cues::TargetKind(target->AvatarActor, spec);
+        if (r.shieldLoss > 0.0f) Cues::Send(target, L"GameplayCue.ShieldDamage." + kind, r.shieldLoss, cue);
+        if (r.healthLoss > 0.0f) Cues::Send(target, L"GameplayCue.Damage." + kind, r.healthLoss, cue);
+        if (r.crit) Cues::Send(target, L"GameplayCue.Damage.CriticalHit", r.healthLoss + r.shieldLoss, cue);
+    }
 
     void DoDamagePipeline(UOrionDamage * damageObject, SDK::Params::GameplayEffectExecutionCalculation_Execute * params) {
-        float damage = CalculateDamage(damageObject, params);
+        const DamageResult r = CalculateDamage(damageObject, params);
 
-        ApplyDamage(damageObject, params, damage);
+        ApplyDamage(damageObject, params, r);
 
-        ProcDamageSFX(params, damage);
+        ApplySourceEffects(damageObject, params, r);
+
+        Signals::FireHit(params, r, r.health);
+
+        SendDamageCues(params, r);
     }
 }
 
