@@ -77,6 +77,7 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
       <LanguageStandard>stdcpplatest</LanguageStandard>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <WholeProgramOptimization>false</WholeProgramOptimization>
     </ClCompile>
     <Link>
@@ -90,6 +91,9 @@
   <ItemGroup>
     <ClInclude Include="BotCaptain.h" />
     <ClInclude Include="TeamMessages.h" />
+    <ClInclude Include="Core\Engine.h" />
+    <ClInclude Include="Damage\Damage.h" />
+    <ClInclude Include="Damage\DamageInternal.h" />
     <ClInclude Include="dllmain.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="pch.h" />
@@ -99,6 +103,11 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="dllmain.cpp" />
+    <ClCompile Include="Core\Engine.cpp" />
+    <ClCompile Include="Damage\Calculation.cpp" />
+    <ClCompile Include="Damage\Cues.cpp" />
+    <ClCompile Include="Damage\Damage.cpp" />
+    <ClCompile Include="Damage\Signals.cpp" />
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='v45|Win32'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='v45|x64'">Create</PrecompiledHeader>

@@ -39,6 +39,7 @@
 #include "json/json.h"
 #include "BotCaptain.h"
 #include "TeamMessages.h"
+#include "Damage/Damage.h"
 
 namespace Hooking {
     extern volatile long long g_diagTickCounter;
@@ -381,11 +382,6 @@ namespace PLOffsets {
 
     static const uintptr_t MALLOC = 0xBD2AE0;
     static const uintptr_t FREE = 0xBC7030;
-
-
-    static const uintptr_t GET_DAMAGE_STATICS = 0x56BF00;
-    static const uintptr_t CALCULATE_CAPTURED_ATTRIBUTE_MAGNITUDE = 0x3134DE0;
-    static const uintptr_t GET_INSTIGATOR_ASC = 0x392290;
 
     static const uintptr_t FIND_ABILITY_SPEC_FROM_HANDLE = 0x316CBA0;
     static const uintptr_t CLIENT_ACTIVATE_ABILITY_FAILED = 0x3160650;
@@ -759,170 +755,6 @@ namespace GameLogic {
 
     void HideLoadingScreen() {
         EngineLogic::ExecuteConsoleCommand(L"hideloadingscreen");
-    }
-}
-
-namespace DamageCalculations {
-    struct FAggregatorEvaluateParameters
-    {
-        FAggregatorEvaluateParameters()
-            : SourceTags(nullptr)
-            , TargetTags(nullptr)
-            , IncludePredictiveMods(false)
-        {}
-
-        const FGameplayTagContainer* SourceTags;
-        const FGameplayTagContainer* TargetTags;
-
-        TArray<FActiveGameplayEffectHandle> IgnoreHandles;
-
-        FGameplayTagContainer AppliedSourceTagFilter;
-
-        FGameplayTagContainer AppliedTargetTagFilter;
-
-        bool IncludePredictiveMods;
-    };
-
-    __int64 GetDamageStatics() {
-        return (reinterpret_cast<__int64 (*)()>(Globals::ModuleBase + PLOffsets::GET_DAMAGE_STATICS)());
-    }
-
-    float GetDamageCalcInput(__int64 offset, FGameplayEffectCustomExecutionParameters* params) {
-        float out = 0.0f;
-        FAggregatorEvaluateParameters secondParams = FAggregatorEvaluateParameters();
-        bool calcSucceeded = reinterpret_cast<bool(*)(FGameplayEffectCustomExecutionParameters*, FGameplayEffectAttributeCaptureDefinition*, FAggregatorEvaluateParameters*, float*)>(Globals::ModuleBase + PLOffsets::CALCULATE_CAPTURED_ATTRIBUTE_MAGNITUDE)(params, (FGameplayEffectAttributeCaptureDefinition*)(GetDamageStatics() + offset), &secondParams, &out);
-        return out;
-    }
-
-
-        float CalculateDamage(UOrionDamage * damageObject, SDK::Params::GameplayEffectExecutionCalculation_Execute * params) {
-        
-            float total = 0.0f;
-            
-            float BasePower = GetDamageCalcInput(0x38, &params->ExecutionParams);
-
-            float AttackRating = GetDamageCalcInput(0x68, &params->ExecutionParams);
-
-            float AoERating = GetDamageCalcInput(0x2D8, &params->ExecutionParams);
-
-            total = BasePower + AttackRating + AoERating;
-
-            constexpr bool ENABLE_MINION_DMG_FIX = true;
-            if (ENABLE_MINION_DMG_FIX
-                && BasePower > 0.0f
-                && fabs(BasePower - AttackRating) < 0.01f) {
-                AActor* dmgSrc = nullptr;
-                if (params->ExecutionParams.OwningSpec) {
-                    UOrionAbilitySystemComponent* sASC =
-                        reinterpret_cast<UOrionAbilitySystemComponent* (*)(FGameplayEffectContextHandle*)>(
-                            Globals::ModuleBase + PLOffsets::GET_INSTIGATOR_ASC)(
-                                &params->ExecutionParams.OwningSpec->EffectContext);
-                    if (sASC && IsValidUE4Object(sASC)) dmgSrc = sASC->AvatarActor;
-                }
-                if (dmgSrc && IsValidUE4Object(dmgSrc)) {
-                    std::string sn = dmgSrc->GetFullName();
-                    bool isMinionCreep =
-                          sn.find("Minion") != std::string::npos || sn.find("minion") != std::string::npos
-                       || sn.find("Creep")  != std::string::npos || sn.find("creep")  != std::string::npos;
-                    bool isHero = dmgSrc->IsA(AOrionCharHero::StaticClass());
-                    bool isBoss = sn.find("Dragon")     != std::string::npos || sn.find("dragon")     != std::string::npos
-                               || sn.find("PrimeHelix") != std::string::npos || sn.find("primehelix") != std::string::npos;
-                    if ((isMinionCreep || isBoss) && !isHero) {
-                        float corrected = BasePower + AoERating;
-                        total = corrected;
-                    }
-                }
-            }
-
-            return total;
-
-    }
-
-
-    void ApplyDamage(UOrionDamage * damageObject, SDK::Params::GameplayEffectExecutionCalculation_Execute * params, float damage) {
-        params->OutExecutionOutput.OutputModifiers = *(reinterpret_cast<TArray<FGameplayModifierEvaluatedData>*>(EngineLogic::Malloc(sizeof(TArray<FGameplayModifierEvaluatedData>), 0)));
-
-        FGameplayModifierEvaluatedData* evaluatedData = reinterpret_cast<FGameplayModifierEvaluatedData*>(EngineLogic::Malloc(sizeof(FGameplayModifierEvaluatedData), 0));
-
-        FGameplayEffectAttributeCaptureDefinition toCapture = FGameplayEffectAttributeCaptureDefinition();
-
-        toCapture = damageObject->RelevantAttributesToCapture[0];
-
-        if (toCapture.AttributeToCapture.Attribute && (uintptr_t)toCapture.AttributeToCapture.Attribute != 0xffffffff) {
-            FGameplayAttribute newAttr = *(reinterpret_cast<FGameplayAttribute*>(EngineLogic::Malloc(sizeof(FGameplayAttribute*), 0)));;
-
-            newAttr.Attribute = toCapture.AttributeToCapture.Attribute;
-            newAttr.AttributeName = FString();
-            void* str = EngineLogic::Malloc(sizeof(L"Health"), 0);
-            const wchar_t* my_str = L"Health";
-            memcpy_s(str, sizeof(L"Health"), my_str, sizeof(L"Health"));
-            
-            newAttr.AttributeOwner = toCapture.AttributeToCapture.AttributeOwner;
-
-            evaluatedData->Attribute = newAttr;
-
-            evaluatedData->IsValid = true;
-
-            evaluatedData->Handle = *(reinterpret_cast<FActiveGameplayEffectHandle*>(EngineLogic::Malloc(sizeof(FActiveGameplayEffectHandle), 0)));
-            evaluatedData->Magnitude = damage * -1.0;
-            evaluatedData->ModifierOp = EGameplayModOp::Additive;
-
-
-            newAttr.AttributeName.Data = (wchar_t*)str;
-            newAttr.AttributeName.NumElements = 6;
-            newAttr.AttributeName.MaxElements = 6;
-
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.OutputModifiers.Data = evaluatedData;
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.OutputModifiers.NumElements = 1;
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.OutputModifiers.MaxElements = 1;
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.bHandledGameplayCuesManually = false;
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.bHandledStackCountManually = false;
-            ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->OutExecutionOutput.bTriggerConditionalGameplayEffects = true;
-        }
-    }
-
-
-        void ProcDamageSFX(SDK::Params::GameplayEffectExecutionCalculation_Execute * params, float damage) {
-
-
-        UGameplayCueNotify_Static* gc = nullptr;
-        FGameplayCueParameters cueParams = FGameplayCueParameters();
-
-        cueParams.NormalizedMagnitude = damage;
-        cueParams.RawMagnitude = damage;
-
-        cueParams.AbilityLevel = ((SDK::Params::GameplayEffectExecutionCalculation_Execute*)params)->ExecutionParams.OwningSpec->Level;
-        cueParams.EffectContext = params->ExecutionParams.OwningSpec->EffectContext;
-
-        UOrionAbilitySystemComponent* instigatorASC = reinterpret_cast<UOrionAbilitySystemComponent * (*)(FGameplayEffectContextHandle*)>(Globals::ModuleBase + PLOffsets::GET_INSTIGATOR_ASC)(&params->ExecutionParams.OwningSpec->EffectContext);
-
-        FGameplayTag tag = FGameplayTag();
-
-        FPredictionKey key = FPredictionKey();
-
-        if (instigatorASC) {
-            if (instigatorASC->AvatarActor && instigatorASC->AvatarActor->IsA(AOrionCharHero::StaticClass())) {
-                key.Base = INT16_MAX;
-                key.Current = INT16_MAX;
-            }
-            else {
-                key.Base = INT16_MAX - 1;
-                key.Current = INT16_MAX - 1;
-            }
-        }
-
-
-        params->ExecutionParams.TargetAbilitySystemComponent.Get()->NetMulticast_InvokeGameplayCueExecuted_WithParams(tag, key, cueParams);
-
-    }
-
-
-    void DoDamagePipeline(UOrionDamage * damageObject, SDK::Params::GameplayEffectExecutionCalculation_Execute * params) {
-        float damage = CalculateDamage(damageObject, params);
-
-        ApplyDamage(damageObject, params, damage);
-
-        ProcDamageSFX(params, damage);
     }
 }
 
@@ -2789,7 +2621,7 @@ namespace Hooking {
             if (!targetASC) return false;
             if (!targetASC->AvatarActor) return false;
 
-            DamageCalculations::DoDamagePipeline(dmg, dmgParams);
+            Damage::DoDamagePipeline(dmg, dmgParams);
             return true;
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {

@@ -39,6 +39,8 @@
 !/Server/dllmain.h
 !/Server/BotCaptain.h
 !/Server/TeamMessages.h
+!/Server/Core/
+!/Server/Damage/
 !/Server/framework.h
 !/Server/pch.cpp
 !/Server/pch.h

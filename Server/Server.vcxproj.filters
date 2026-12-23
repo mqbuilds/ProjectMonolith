@@ -16,6 +16,12 @@
     <Filter Include="SDKv45">
       <UniqueIdentifier>{e1cea0a3-4aae-4613-b8a5-4f1d5059693a}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Core">
+      <UniqueIdentifier>{6b0f3a52-0d0e-4c51-9a63-2f1f6f0c8a11}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Damage">
+      <UniqueIdentifier>{c2d8e6a4-5b37-4f0e-8c1d-7a9e3b4f2d22}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="framework.h">
@@ -53,5 +59,29 @@
     <ClCompile Include="SDKv45\CoreUObject_functions.cpp">
       <Filter>SDKv45</Filter>
     </ClCompile>
+    <ClCompile Include="Core\Engine.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="Damage\Calculation.cpp">
+      <Filter>Damage</Filter>
+    </ClCompile>
+    <ClCompile Include="Damage\Cues.cpp">
+      <Filter>Damage</Filter>
+    </ClCompile>
+    <ClCompile Include="Damage\Damage.cpp">
+      <Filter>Damage</Filter>
+    </ClCompile>
+    <ClCompile Include="Damage\Signals.cpp">
+      <Filter>Damage</Filter>
+    </ClCompile>
+    <ClInclude Include="Core\Engine.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Damage\Damage.h">
+      <Filter>Damage</Filter>
+    </ClInclude>
+    <ClInclude Include="Damage\DamageInternal.h">
+      <Filter>Damage</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>
